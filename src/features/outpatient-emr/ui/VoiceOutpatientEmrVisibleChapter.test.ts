@@ -3,6 +3,7 @@ import { createApp, h, nextTick, reactive, type App } from 'vue';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { OutpatientEmrTemplateField } from '../types';
 import VoiceOutpatientEmrVisibleChapter from './VoiceOutpatientEmrVisibleChapter.vue';
+import VoiceOutpatientEmrRecord from './VoiceOutpatientEmrRecord.vue';
 
 let app: App | undefined;
 let root: HTMLDivElement | undefined;
@@ -16,6 +17,20 @@ const field: OutpatientEmrTemplateField = {
 afterEach(() => { app?.unmount(); root?.remove(); });
 
 describe('voice chapter display configuration', () => {
+  it.each(['text', 'dictionary'] as const)('renders one delimiter for a %s field whose source name ends in a colon', async shape => {
+    const slot = { ...field, name: '观察项目 ：', type: shape === 'text' ? 'text' : 'select',
+      dictionaryItems: shape === 'text' ? [] : field.dictionaryItems };
+    root = document.createElement('div'); document.body.append(root);
+    app = createApp({ setup: () => () => h(VoiceOutpatientEmrRecord, {
+      field: slot, title: slot.name, value: shape === 'text' ? '合成记录。' : '有', editable: true,
+    }) });
+    app.mount(root); await nextTick();
+    expect(root.querySelector(shape === 'text' ? '.clinical-record-line label' : '.dictionary-line strong')?.textContent)
+      .toBe('观察项目：');
+    expect(root.querySelector('[data-outpatient-emr-field-id="shown"]')).not.toBeNull();
+    expect(slot.name).toBe('观察项目 ：');
+  });
+
   it('uses the chapter title for a prefixed paragraph control while retaining its original writeback key', async () => {
     const history = { ...field, id: '请输入既往史', name: '请输入既往史', type: 'text',
       articleId: 'history', articleName: '既往史', articleDefinitionName: '既往史',

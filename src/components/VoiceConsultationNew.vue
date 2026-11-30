@@ -788,7 +788,6 @@ const templateRecordSections = computed(() => voiceTemplateDraft.chapterRows.val
   if (voiceTemplateDraft.template.value && (text.trim() || boundCount)) {
     if (!chapter.fieldIds.length) bindingNote = '本章为只读资料，HIS 未提供可回写字段。';
     else if (!boundCount) bindingNote = '本章正文尚无可回写字段，可在“选择回写 → 模板回写字段”中核对或补录。';
-    else if (boundCount < chapter.fieldIds.length) bindingNote = `可回写 ${boundCount}/${chapter.fieldIds.length} 项模板字段`;
   }
   return { ...chapter, text, suggestions, facts, bindingNote, readonly: !chapter.fieldIds.length, recordKey: null };
 }));

@@ -1,5 +1,6 @@
 import type { OutpatientEmrRecordField, OutpatientEmrTemplateField, OutpatientEmrTemplateParseResult } from '../types';
 import { resolveOutpatientEmrFinalDictionaryItem } from './outpatientEmrDictionary';
+import { resolveOutpatientEmrFieldMapping } from './outpatientEmrFieldMapping';
 import { readFieldSourceText } from './outpatientEmrTemplate';
 import { isTemplateObject, readOutpatientEmrChapters } from './outpatientEmrTemplateDefinition';
 import { isAdministrativeTemplateSlot, isOutpatientEmrDurationField, resolveOutpatientEmrFieldPromptProfile } from './outpatientEmrPromptGenerator';
@@ -35,22 +36,43 @@ export interface OutpatientEmrDocumentChapter {
   referenceSlots?: Array<{ id: string; name: string; htmlText: string; readonly: boolean }>;
 }
 
+/** UI components own the separator; source names and clinical values remain untouched. */
+export function normalizeOutpatientEmrDisplayTitle(label: string): string {
+  return label.trim().replace(/(?:\s*[：:])+$/u, '').trim();
+}
+
+function normalizeChapterBodyName(label: string): string {
+  return normalizeOutpatientEmrDisplayTitle(label).replace(/^(?:请输入|请填写)\s*/u, '').trim();
+}
+
 function chapterBodyNameMatches(field: OutpatientEmrTemplateField, titles: readonly string[]): boolean {
-  const normalize = (label: string) => label.trim().replace(/^(?:请输入|请填写)\s*/u, '').replace(/[：:]$/u, '').trim();
-  const names = new Set(titles.filter(Boolean).map(normalize));
+  const names = new Set(titles.filter(Boolean).map(normalizeChapterBodyName));
   return [field.name, field.id].some(label => {
-    const name = normalize(label);
+    const name = normalizeChapterBodyName(label);
     return names.has(name) || names.has(name.replace(/(?:结果文本|文本|全文|正文|内容|详情|描述)$/u, ''))
       || ['全文', '章节正文', '正文'].includes(name);
   });
 }
 
-/** Input instructions name the control, not another clinical paragraph. */
+/** Caption equivalence is presentation-only; it does not make a partial field an entire chapter's edit target. */
+function usesChapterTitle(field: OutpatientEmrTemplateField, title: string): boolean {
+  if (!['text', 'textarea'].includes(field.type.toLowerCase()) || field.dictionaryItems.length
+    || resolveOutpatientEmrFieldPromptProfile(field).shape !== 'narrative') return false;
+  if (chapterBodyNameMatches(field, [title, field.articleId, field.articleDefinitionName])) return true;
+  const ownMeaning = resolveOutpatientEmrFieldMapping({
+    fieldId: normalizeChapterBodyName(field.id), fieldName: normalizeChapterBodyName(field.name),
+  });
+  const chapterMeaning = resolveOutpatientEmrFieldMapping({
+    fieldId: '', fieldName: '', articleName: title, articleId: field.articleId,
+    articleDefinitionName: field.articleDefinitionName,
+  });
+  return ownMeaning.recordField !== null && ownMeaning.recordField === field.recordField
+    && ownMeaning.recordField === chapterMeaning.recordField;
+}
+
+/** Input instructions and equivalent narrative aliases name the control, not another clinical paragraph. */
 export function outpatientEmrChapterFieldTitle(field: OutpatientEmrTemplateField, title: string): string {
-  return ['text', 'textarea'].includes(field.type.toLowerCase()) && !field.dictionaryItems.length
-    && resolveOutpatientEmrFieldPromptProfile(field).shape === 'narrative'
-    && chapterBodyNameMatches(field, [title, field.articleId, field.articleDefinitionName])
-    ? title : field.name || title;
+  return normalizeOutpatientEmrDisplayTitle(usesChapterTitle(field, title) ? title : field.name || title);
 }
 
 /** A bare input can be a duration, a measurement or a detail. Only a named full-body
@@ -84,7 +106,8 @@ function hidden(element: HTMLElement): boolean {
 }
 
 function fieldLabel(field: OutpatientEmrTemplateField): string {
-  return (field.name || field.id).replace(/标志$/u, '') || field.name || field.id;
+  const label = normalizeOutpatientEmrDisplayTitle(field.name || field.id);
+  return label.replace(/标志$/u, '') || label;
 }
 
 // A pair joined by a slash has a shared unit only when the template supplies it after both slots.
@@ -96,9 +119,9 @@ function sharedPairUnit(parts: ScannedPart[]): string {
   return between === '/' && /^(?:[a-zA-Zμµ℃℉%][a-zA-Zμµ℃℉%²³0-9/^·]*|次\/分)$/u.test(suffix) ? suffix : '';
 }
 
-function labelAndSlot(field: OutpatientEmrTemplateField, unit = ''): SourcePart[] {
+function labelAndSlot(field: OutpatientEmrTemplateField, unit = '', title?: string): SourcePart[] {
   return [
-    { kind: 'text', text: fieldLabel(field) + '：' },
+    ...(title && usesChapterTitle(field, title) ? [] : [{ kind: 'text' as const, text: fieldLabel(field) + '：' }]),
     { kind: 'field', field },
     ...(unit ? [{ kind: 'text' as const, text: unit }] : []),
   ];
@@ -118,10 +141,10 @@ function articleTitle(article: HTMLElement): string {
     label.querySelectorAll<HTMLElement>('*').forEach(child => {
       if (hidden(child) || child.matches(SLOT)) child.remove();
     });
-    const title = label.textContent?.replace(/\s+/gu, ' ').trim().replace(/[：:]$/u, '').trim();
+    const title = normalizeOutpatientEmrDisplayTitle(label.textContent?.replace(/\s+/gu, ' ') || '');
     if (title) return title;
   }
-  return (article.dataset.name || article.dataset.article || article.dataset.id || '').trim();
+  return normalizeOutpatientEmrDisplayTitle(article.dataset.name || article.dataset.article || article.dataset.id || '');
 }
 
 /** Reads the structure from the current rendered instance. Slot nodes are atomic:
@@ -201,7 +224,7 @@ function scanNarrative(
       let section = sections.get(key);
       if (!section) {
         section = {
-          key, title: chapter?.title || field.articleName || field.articleDefinitionName || field.articleId,
+          key, title: chapter?.title || normalizeOutpatientEmrDisplayTitle(field.articleName || field.articleDefinitionName || field.articleId),
           recordField: field.recordField, fields: [], directField: null, clauses: [],
         };
         sections.set(key, section);
@@ -317,7 +340,7 @@ function scanNarrative(
     if (field.readonly || seenFields.has(field.id)) continue;
     seenFields.add(field.id);
     parsed.push({
-      key: JSON.stringify(['field', field.articleTemplateId, field.id]), title: field.name || field.id,
+      key: JSON.stringify(['field', field.articleTemplateId, field.id]), title: normalizeOutpatientEmrDisplayTitle(field.name || field.id),
       recordField: field.recordField, fields: [field], directField: null, fallback: true,
       clauses: [{ parts: [{ kind: 'field', field }], separator: '' }],
     });
@@ -337,6 +360,14 @@ function scanNarrative(
 }
 
 function templateParts(section: OutpatientEmrNarrativeSection, clause: OutpatientEmrNarrativeClause): SourcePart[] {
+  const firstSlot = clause.parts.findIndex(part => part.kind === 'field');
+  const slot = clause.parts[firstSlot];
+  const prefix = clause.parts.slice(0, firstSlot).map(part => part.kind === 'text' ? part.text : '').join('').trim();
+  if (firstSlot > 0 && /[：:]$/u.test(prefix) && slot.kind === 'field' && usesChapterTitle(slot.field, section.title)
+    && [slot.field.name, slot.field.id, section.title, slot.field.articleId, slot.field.articleName, slot.field.articleDefinitionName]
+      .some(label => normalizeChapterBodyName(prefix) === normalizeChapterBodyName(label))) {
+    return clause.parts.slice(firstSlot);
+  }
   if (clause.parts.some(part => part.kind === 'text' && part.text.trim())) return clause.parts;
   const slots = clause.parts.filter((part): part is Slot => part.kind === 'field');
   if (slots.length === 2) {
@@ -351,7 +382,7 @@ function templateParts(section: OutpatientEmrNarrativeSection, clause: Outpatien
     if (part.kind === 'field' && (section.directField === part.field || part.field.projectionMode === 'direct' || fieldLabel(part.field) === section.title)) return [part];
   }
   return clause.parts.flatMap((part, index) => part.kind === 'field'
-    ? [...(index ? [{ kind: 'text' as const, text: '；' }] : []), ...labelAndSlot(part.field)] : []);
+    ? [...(index ? [{ kind: 'text' as const, text: '；' }] : []), ...labelAndSlot(part.field, '', section.title)] : []);
 }
 
 export function renderOutpatientEmrNarrative(
@@ -378,7 +409,7 @@ export function renderOutpatientEmrNarrative(
     const incomplete = available.some(part => part.kind === 'field' && !valueFor(part.field).trim());
     const unit = incomplete ? sharedPairUnit(source) : '';
     const visible: SourcePart[] = incomplete
-      ? present.flatMap((slot, index) => [...(index ? [{ kind: 'text' as const, text: '；' }] : []), ...labelAndSlot(slot.field, unit)])
+      ? present.flatMap((slot, index) => [...(index ? [{ kind: 'text' as const, text: '；' }] : []), ...labelAndSlot(slot.field, unit, section.title)])
       : available;
     const previousText = result[result.length - 1]?.text || '';
     if (result.length && !/[。！？!?；;，,]$/u.test(previousText)) {

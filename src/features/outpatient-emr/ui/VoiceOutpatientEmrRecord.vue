@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import type { ClinicalRecordExplicitFact, ClinicalRecordFactSuggestion } from '@features/clinical-result';
 import VoiceRecordFieldEditor from '@features/voice-consultation/ui/VoiceRecordFieldEditor.vue';
 import { resolveOutpatientEmrFinalDictionaryItem } from '../lib/outpatientEmrDictionary';
+import { normalizeOutpatientEmrDisplayTitle } from '../lib/outpatientEmrNarrative';
 import { OUTPATIENT_EMR_FIELD_CONFLICT_LABEL, OUTPATIENT_EMR_FIELD_SOURCE_LABELS } from '../lib/outpatientEmrTemplate';
 import type { OutpatientEmrFieldValueSource, OutpatientEmrTemplateField } from '../types';
 
@@ -28,6 +29,7 @@ const sourceDescription = computed(() => props.conflict
   : props.source && OUTPATIENT_EMR_FIELD_SOURCE_LABELS[props.source]);
 const dictionaryItem = computed(() => resolveOutpatientEmrFinalDictionaryItem(props.field, props.value));
 const dictionaryText = computed(() => dictionaryItem.value?.text ?? props.value);
+const displayTitle = computed(() => normalizeOutpatientEmrDisplayTitle(props.title));
 
 function update(value: string): void {
   if (props.editable) emit('update-field', props.field.id, value);
@@ -45,10 +47,10 @@ function update(value: string): void {
   >
     <div v-if="field.dictionaryItems.length" class="record-field record-field-document">
       <label class="dictionary-line">
-        <strong>{{ title }}：</strong>
+        <strong>{{ displayTitle }}：</strong>
         <span class="dictionary-value">
           <select
-            :aria-label="title"
+            :aria-label="displayTitle"
             :disabled="!editable"
             :value="dictionaryText"
             @change="update(($event.target as HTMLSelectElement).value)"
@@ -66,8 +68,8 @@ function update(value: string): void {
     <VoiceRecordFieldEditor
       v-else
       :model-value="value"
-      :title="title"
-      :placeholder="`请输入${title}...`"
+      :title="displayTitle"
+      :placeholder="`请输入${displayTitle}...`"
       :rows="2"
       :presentation="presentation"
       :commit-on-blur="presentation === 'form'"

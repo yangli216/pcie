@@ -545,7 +545,7 @@ describe('voice result with an HIS outpatient template', () => {
     expect(host.received[0].fieldValues).toMatchObject({ symptom: '咳嗽', duration: '3' });
   });
 
-  it.each([false, true])('binds same-stream examination candidates and education to empty template leaves (hidden vitals=%s)', async hiddenVitals => {
+  it.each([[false, false], [false, true], [true, false], [true, true]] as const)('binds examination candidates and education to template leaves (hidden vitals=%s, cache=%s)', async (hiddenVitals, cache) => {
     const context = fiveFieldTemplateContext(hiddenVitals);
     const suggestions = [{ id: 'SYN-EXAM', field: 'physicalExam', question: '核查腹部体征',
       negativeRecordText: '腹软，无反跳痛。', rationale: '合成待核查项', priority: 'critical', status: 'pending', chapterId: 'exam' }] as const;
@@ -553,10 +553,12 @@ describe('voice result with an HIS outpatient template', () => {
       fieldValues: { 主诉文本: '上腹痛半天', 现病史文本: '持续性上腹痛半天，未呕吐。', 请输入既往史: '', 其他体格检查: '', 注意事项文本: '' },
       record: { chiefComplaint: '上腹痛半天', historyOfPresentIllness: '持续性上腹痛半天，未呕吐。',
         pastMedicalHistory: '', physicalExam: '', precautions: '按医嘱复诊，携带检查报告。' },
+      cachedChapterTexts: cache ? { exam: '其他体格检查：旧的自动章节预览。' } : undefined,
     });
     await vi.waitFor(() => expect(submit().disabled).toBe(false));
-    const exam = recordLine(hiddenVitals ? '其他体格检查' : '体格检查');
-    expect(exam.textContent).toContain('腹软，无反跳痛。');
+    const exam = recordLine('体格检查');
+    expect(recordText('体格检查')).toBe('腹软，无反跳痛。');
+    expect(exam.textContent).not.toContain('其他体格检查：');
     expect(exam.querySelector('[data-clinical-fact-id="SYN-EXAM"]')).not.toBeNull();
     expect(recordText('注意事项及宣教')).toContain('携带检查报告');
     expect(recordText('既往史')).toContain('未记录');
@@ -571,6 +573,25 @@ describe('voice result with an HIS outpatient template', () => {
       expect(values).not.toHaveProperty('请输入既往史');
     }
     expect(Object.keys(result.fieldValues).every(id => context.template.targetFieldIds.includes(id))).toBe(true);
+  });
+
+  it('normalizes fragmented source captions and chapter punctuation in the result without changing submitted field keys', async () => {
+    const context = templateContext();
+    context.template.templateHtml = context.template.templateHtml.replace(
+      'data-name="主诉"><h3>HIS 主诉栏</h3>',
+      'data-name="主诉 ："><span>主</span><span>诉 </span><span> ： </span>',
+    );
+    const fieldValues = { 主诉文本: '咳嗽三天。', 现病史文本: '受凉后出现咳嗽。' };
+    await mountResult(context, ref(true), ref(false), [], undefined, '女', [], { fieldValues });
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    expect(recordLabels()).toEqual(['主诉：', '现病史：']);
+    expect(recordText('主诉')).toBe(fieldValues.主诉文本);
+    expect(recordText('现病史')).toBe(fieldValues.现病史文本);
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0].fieldValues).toEqual(fieldValues);
+    expect(host.received[0].emrFieldValues).toMatchObject(fieldValues);
+    expect(host.model).not.toHaveBeenCalled();
   });
 
   it('renders required history items as plain template prose and writes doctor edits under the original field ID', async () => {
@@ -607,13 +628,13 @@ describe('voice result with an HIS outpatient template', () => {
     await vi.waitFor(() => expect(submit().disabled).toBe(false));
     const expected = action === '修改' ? '医生记录的腹部体征。' : '';
     if (action === '移除') {
-      recordLine('其他体格检查').querySelector<HTMLButtonElement>('[data-clinical-fact-id="SYN-EXAM"]')!.click();
+      recordLine('体格检查').querySelector<HTMLButtonElement>('[data-clinical-fact-id="SYN-EXAM"]')!.click();
       await nextTick();
-      clickButton(recordLine('其他体格检查'), '移除');
+      clickButton(recordLine('体格检查'), '移除');
     } else {
-      await editField('其他体格检查', expected);
+      await editField('体格检查', expected);
     }
-    await vi.waitFor(() => expect(recordText('其他体格检查')).toBe(expected || '未记录（点击补充）'));
+    await vi.waitFor(() => expect(recordText('体格检查')).toBe(expected || '未记录（点击补充）'));
     expect(host.model).not.toHaveBeenCalled();
     submit().click();
     await vi.waitFor(() => expect(host.received).toHaveLength(1));
@@ -843,7 +864,7 @@ describe('voice result with an HIS outpatient template', () => {
       await vi.waitFor(() => {
         expect(history.disabled).toBe(false);
         expect(exam.disabled).toBe(true);
-        expect(container.textContent).toContain('可回写 1/2 项模板字段');
+        expect(container.textContent).not.toMatch(/可回写 \d+\/\d+ 项模板字段/);
       });
       if (history.getAttribute('aria-checked') !== 'true') history.click();
     }
@@ -900,7 +921,7 @@ describe('voice result with an HIS outpatient template', () => {
       expect(defaults()).toHaveLength(1);
       expect(defaults()[0].previousElementSibling?.getAttribute('data-outpatient-emr-field-id')).toBe('结核史标志');
       expect(row.disabled).toBe(false);
-      expect(container.textContent).toContain('可回写 1/2 项模板字段');
+      expect(container.textContent).not.toMatch(/可回写 \d+\/\d+ 项模板字段/);
     });
     if (row.getAttribute('aria-checked') !== 'true') row.click();
     await vi.waitFor(() => expect(submit().disabled).toBe(false));

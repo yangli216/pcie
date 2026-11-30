@@ -152,6 +152,89 @@ describe('outpatient clinical narrative', () => {
 
 
 describe('the rendered HIS chapter document', () => {
+  it.each([
+    ['主诉', '请输入主诉', 'chiefComplaint'],
+    ['现病史', '请输入现病史', 'historyOfPresentIllness'],
+    ['既往史', '请填写既往史', 'pastMedicalHistory'],
+    ['个人史', '个人史文本', 'personalHistory'],
+    ['家族史', '家族史文本', 'familyHistory'],
+    ['月经史', '月经史文本', 'menstrualHistory'],
+    ['婚育史', '婚育史文本', 'maritalReproductiveHistory'],
+    ['体格检查', '其他体格检查', 'physicalExam'],
+    ['注意事项及宣教', '注意事项文本', 'precautions'],
+    ['辅助检查', '辅助检查文本', null],
+    ['西医诊断', '西医诊断文本', null],
+  ] as const)('renders %s once when its template caption is split across inline nodes', (title, name, recordField) => {
+    const field = { ...customField('body', name, recordField), articleId: title,
+      articleName: title, articleDefinitionName: title, projectionMode: 'section-compose' as const };
+    const source = `<section data-id="custom" data-article="${title}"><span>${title.slice(0, 1)}</span>`
+      + `<span>${title.slice(1)} </span><span> ： </span><span data-id="body" data-type="text"></span></section>`;
+    const [chapter] = buildOutpatientEmrDocument({ sanitizedHtml: source, fields: [field], targetFields: [field] });
+    const body = `医生原文保留“${title}：待补充”。`;
+    expect(chapter.title).toBe(title);
+    expect(renderVoiceOutpatientEmrChapter(chapter, { body })).toBe(body);
+    expect(field.name).toBe(name);
+  });
+
+  it.each([' ： ', ' : '])('normalizes only template captions with delimiter %s', delimiter => {
+    const field = { ...customField('其他体格检查', '其他体格检查', 'physicalExam'),
+      articleId: '体格检查', articleName: '体格检查', articleDefinitionName: '体格检查', projectionMode: 'section-compose' as const };
+    const source = `<section data-id="custom" data-article="体格检查">其他体格检查${delimiter}`
+      + '<span data-id="其他体格检查" data-type="text"></span></section>';
+    const [chapter] = buildOutpatientEmrDocument({ sanitizedHtml: source, fields: [field], targetFields: [field] });
+    expect(renderVoiceOutpatientEmrChapter(chapter, { 其他体格检查: '鼻黏膜充血。' })).toBe('鼻黏膜充血。');
+  });
+
+  it('avoids duplicated punctuation for source chapter and measurement names without rewriting their metadata', () => {
+    const field = { ...customField('体温', '体温 ：', 'physicalExam'), articleId: '体格检查',
+      articleName: '体格检查 ：', articleDefinitionName: '体格检查', projectionMode: 'section-compose' as const };
+    const source = '<section data-id="custom" data-article="体格检查" data-name="体格检查 ：">'
+      + '<span data-id="体温" data-type="text"></span></section>';
+    const [chapter] = buildOutpatientEmrDocument({ sanitizedHtml: source, fields: [field], targetFields: [field] });
+    expect(chapter.title).toBe('体格检查');
+    expect(renderVoiceOutpatientEmrChapter(chapter, { 体温: '37.2' })).toBe('体温：37.2');
+    expect(field.name).toBe('体温 ：');
+    expect(field.articleName).toBe('体格检查 ：');
+  });
+
+  it.each([
+    ['其他体格检查', false], ['其他体格检查', true], ['其他体格检查文本', false],
+    ['其他查体', false], ['其他查体文本', true],
+  ] as const)('omits the redundant examination caption %s (template caption=%s), preserving values and specific labels', (name, caption) => {
+    const fields = ['体温', name, '鼻腔检查'].map(id => ({
+      ...customField(id, id, 'physicalExam'), articleId: '体格检查', articleTemplateId: 'exam',
+      articleName: '体格检查', articleDefinitionName: '体格检查', projectionMode: 'section-compose' as const,
+    }));
+    const control = (id: string) => `<span data-id="${id}" data-type="text"></span>`;
+    const source = `<section data-id="exam" data-article="体格检查"><p>体温：${control('体温')}℃</p>`
+      + `<p>${caption ? `${name}：` : ''}${control(name)}</p><p>${control('鼻腔检查')}</p></section>`;
+    const [chapter] = buildOutpatientEmrDocument({ sanitizedHtml: source, fields, targetFields: fields });
+    const body = '腹软。医生原文：其他体格检查：待补充。';
+    const values = { 体温: '37.2', [name]: body, 鼻腔检查: '黏膜充血' };
+    expect(renderVoiceOutpatientEmrChapter(chapter, values)).toBe(`体温：37.2℃；${body}鼻腔检查：黏膜充血`);
+    expect(renderVoiceOutpatientEmrChapter(chapter, { [name]: body })).toBe(body);
+    // Display aliases must not expand which field accepts an entire chapter, or rewrite source metadata.
+    expect(outpatientEmrChapterTextField(chapter)).toBeUndefined();
+    expect(fields[1].name).toBe(name);
+    expect(values[name]).toBe(body);
+    expect(JSON.stringify(describeOutpatientEmrNarrative(chapter.sections))).toContain(`"name":"${name}"`);
+  });
+
+  it('omits only the narrative caption when neighbouring measurement slots are empty, populated or outside the target list', () => {
+    const fields = ['体温', '其他体格检查'].map(id => ({
+      ...customField(id, id, 'physicalExam'), articleId: '体格检查', articleTemplateId: 'exam',
+      articleName: '体格检查', articleDefinitionName: '体格检查', projectionMode: 'section-compose' as const,
+    }));
+    const source = '<section data-id="exam" data-article="体格检查">'
+      + fields.map(field => `<span data-id="${field.id}" data-type="text"></span>`).join('') + '</section>';
+    const [chapter] = buildOutpatientEmrDocument({ sanitizedHtml: source, fields, targetFields: fields });
+    const body = '双肺呼吸音粗。';
+    expect(renderVoiceOutpatientEmrChapter(chapter, { 其他体格检查: body })).toBe(body);
+    expect(renderVoiceOutpatientEmrChapter(chapter, { 体温: '37.2', 其他体格检查: body })).toBe(`体温：37.2；${body}`);
+    const [partial] = buildOutpatientEmrDocument({ sanitizedHtml: source, fields, targetFields: [fields[1]] });
+    expect(renderVoiceOutpatientEmrChapter(partial, { 体温: '37.2', 其他体格检查: body })).toBe(body);
+  });
+
   it.each(['请输入既往史', '请填写既往史'])('renders the full history body without repeating the input instruction %s', name => {
     const full = { ...customField(name, name, 'pastMedicalHistory'), articleId: 'history', articleTemplateId: 'history',
       articleName: '既往史', articleDefinitionName: '既往史', projectionMode: 'section-compose' as const };
