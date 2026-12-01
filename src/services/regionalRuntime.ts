@@ -33,14 +33,15 @@ export async function initializeRegionalRuntime(options?: {
   sanitizeFeatureUsageStorage();
   const updateState = await checkForceUpdateRequired();
   setFeatureUsageClientVersion(updateState.currentVersion);
-  if (updateState.required) {
-    return null;
-  }
-
-  const config = await initializeRegionalClient({
-    allowCachedFallback: options?.allowCachedFallback,
-  });
+  const config = updateState.required
+    ? null
+    : await initializeRegionalClient({ allowCachedFallback: options?.allowCachedFallback });
   if (!config) {
+    if (options?.allowCachedFallback === false) {
+      throw new Error(updateState.required
+        ? updateState.message || '请先完成客户端更新，再测试连接。'
+        : '未获取到服务端启动配置，请检查后端地址和机构编码后重试。');
+    }
     return null;
   }
 

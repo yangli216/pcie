@@ -22,6 +22,7 @@ export {
   getRegionalConnectionDefaults,
   hasRegionalConnectionConfig,
   initializeRegionalClient,
+  isRegionalInitialized,
   regionalGet,
   regionalPost,
   registerDevice,

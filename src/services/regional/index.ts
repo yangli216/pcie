@@ -22,6 +22,7 @@ export {
 } from './config';
 
 export { getDeviceCode } from './device';
+export { isRegionalInitialized } from './storage';
 export { registerDevice } from './registration';
 export {
   getBootstrapConfig,

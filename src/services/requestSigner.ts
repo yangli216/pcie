@@ -8,9 +8,21 @@ const PRIVATE_KEY_STORE_KEY = 'REGIONAL_DEVICE_PRIVATE_KEY';
 const PUBLIC_KEY_STORE_KEY = 'REGIONAL_DEVICE_PUBLIC_KEY';
 const SIGNATURE_CLOCK_OFFSET_STORE_KEY = 'REGIONAL_SIGNATURE_CLOCK_OFFSET_MS';
 
-let cachedKeyPair: { privateKey: CryptoKey; publicKey: CryptoKey } | null = null;
-let cachedPublicKeyBase64: string | null = null;
+interface DeviceSigningKeys {
+  keyPair: CryptoKeyPair;
+  publicKeyBase64: string;
+}
+
+let cachedKeys: DeviceSigningKeys | null = null;
+let keyStoreQueue: Promise<unknown> = Promise.resolve();
 let cachedSignatureClockOffsetMs: number | null = null;
+
+// Serialize loads, replacements and clears so concurrent callers use one persisted identity.
+function useKeyStore<T>(operation: () => Promise<T>): Promise<T> {
+  const result = keyStoreQueue.then(operation, operation);
+  keyStoreQueue = result;
+  return result;
+}
 
 async function sha256Hex(data: string): Promise<string> {
   const encoded = new TextEncoder().encode(data);
@@ -32,7 +44,7 @@ export function normalizeSignaturePath(path: string): string {
   }
 }
 
-export async function generateKeyPair(): Promise<{ publicKeyBase64: string }> {
+async function createStoredKeys(): Promise<DeviceSigningKeys> {
   const keyPair = await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },
     true,
@@ -49,17 +61,10 @@ export async function generateKeyPair(): Promise<{ publicKeyBase64: string }> {
     [PUBLIC_KEY_STORE_KEY]: publicKeyBase64,
   });
 
-  cachedKeyPair = keyPair as { privateKey: CryptoKey; publicKey: CryptoKey };
-  cachedPublicKeyBase64 = publicKeyBase64;
-
-  return { publicKeyBase64 };
+  return { keyPair, publicKeyBase64 };
 }
 
-export async function loadOrGenerateKeyPair(): Promise<{ publicKeyBase64: string }> {
-  if (cachedKeyPair && cachedPublicKeyBase64) {
-    return { publicKeyBase64: cachedPublicKeyBase64 };
-  }
-
+async function readOrCreateStoredKeys(): Promise<DeviceSigningKeys> {
   const storedPrivateJwk = await readPersistentString(PRIVATE_KEY_STORE_KEY);
   const storedPublicBase64 = await readPersistentString(PUBLIC_KEY_STORE_KEY);
 
@@ -74,19 +79,39 @@ export async function loadOrGenerateKeyPair(): Promise<{ publicKeyBase64: string
         'spki', publicKeyBuffer, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']
       );
 
-      cachedKeyPair = { privateKey, publicKey };
-      cachedPublicKeyBase64 = storedPublicBase64;
-      return { publicKeyBase64: cachedPublicKeyBase64! };
+      return { keyPair: { privateKey, publicKey }, publicKeyBase64: storedPublicBase64 };
     } catch {
       // corrupted key data, regenerate
     }
   }
 
-  return generateKeyPair();
+  return createStoredKeys();
+}
+
+function getDeviceKeys(replace = false): Promise<DeviceSigningKeys> {
+  return useKeyStore(async () => {
+    if (cachedKeys && !replace) return cachedKeys;
+    try {
+      cachedKeys = replace ? await createStoredKeys() : await readOrCreateStoredKeys();
+      return cachedKeys;
+    } catch (cause) {
+      throw Object.assign(new Error('无法加载或创建本机设备密钥，请确认当前用户可以读写客户端数据目录后重试。'), { cause });
+    }
+  });
+}
+
+export async function generateKeyPair(): Promise<{ publicKeyBase64: string }> {
+  const { publicKeyBase64 } = await getDeviceKeys(true);
+  return { publicKeyBase64 };
+}
+
+export async function loadOrGenerateKeyPair(): Promise<{ publicKeyBase64: string }> {
+  const { publicKeyBase64 } = await getDeviceKeys();
+  return { publicKeyBase64 };
 }
 
 export function getPublicKeyBase64(): string | null {
-  return cachedPublicKeyBase64;
+  return cachedKeys?.publicKeyBase64 ?? null;
 }
 
 function readSignatureClockOffsetMs(): number {
@@ -131,9 +156,10 @@ export function updateSignatureClockOffset(serverTime: unknown, clientNow = Date
 }
 
 export async function clearKeyPair(): Promise<void> {
-  cachedKeyPair = null;
-  cachedPublicKeyBase64 = null;
-  await removePersistentStrings([PRIVATE_KEY_STORE_KEY, PUBLIC_KEY_STORE_KEY]);
+  await useKeyStore(async () => {
+    cachedKeys = null;
+    await removePersistentStrings([PRIVATE_KEY_STORE_KEY, PUBLIC_KEY_STORE_KEY]);
+  });
 }
 
 export interface SignatureHeaders {
@@ -148,9 +174,7 @@ export async function signRequest(
   path: string,
   body?: string
 ): Promise<SignatureHeaders> {
-  if (!cachedKeyPair) {
-    throw new Error('密钥对未加载，请先调用 loadOrGenerateKeyPair');
-  }
+  const { keyPair } = await getDeviceKeys();
 
   const timestamp = String(getSignatureTimestampMs());
   const nonce = crypto.randomUUID();
@@ -168,7 +192,7 @@ export async function signRequest(
 
   const signatureBuffer = await crypto.subtle.sign(
     { name: 'ECDSA', hash: 'SHA-256' },
-    cachedKeyPair.privateKey,
+    keyPair.privateKey,
     new TextEncoder().encode(stringToSign)
   );
 
@@ -190,9 +214,7 @@ export async function signRequest(
 export async function signWebSocketParams(
   path: string
 ): Promise<{ ts: string; nonce: string; sig: string }> {
-  if (!cachedKeyPair) {
-    throw new Error('密钥对未加载');
-  }
+  const { keyPair } = await getDeviceKeys();
 
   const timestamp = String(getSignatureTimestampMs());
   const nonce = crypto.randomUUID();
@@ -210,7 +232,7 @@ export async function signWebSocketParams(
 
   const signatureBuffer = await crypto.subtle.sign(
     { name: 'ECDSA', hash: 'SHA-256' },
-    cachedKeyPair.privateKey,
+    keyPair.privateKey,
     new TextEncoder().encode(stringToSign)
   );
 

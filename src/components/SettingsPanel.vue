@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
-  getCachedBootstrap,
   getDeviceCode,
   getRegionalConnectionConfig,
   getRegionalConnectionDefaults,
+  isRegionalInitialized,
   saveRegionalConnectionConfig,
 } from '../services/regionalClient';
 import { reinitializeRegionalRuntime } from '../services/regionalRuntime';
@@ -108,16 +108,9 @@ const {
 });
 
 function formatRegionalConnectionError(baseUrl: string, error: unknown): string {
-  const message = formatUserFacingError(error, {
+  return formatUserFacingError(error, {
     fallback: `无法连接 ${baseUrl}，请确认 PCIE Server 已启动，且该地址可访问。`,
   }).trim();
-  if (message.includes('授权已失效') || message.includes('设备鉴权失败')) {
-    return `参数已保存，但设备鉴权失败：${message}`;
-  }
-  if (message.includes('机构编码不存在')) {
-    return `参数已保存，但机构编码未被后台识别：${message}`;
-  }
-  return `参数已保存，但当前连接失败：${message}`;
 }
 
 async function loadConnectionSettings(): Promise<void> {
@@ -159,9 +152,12 @@ async function saveSettings(): Promise<void> {
       trackFormSubmit('regional_connection_saved', { regionalBaseUrl: baseUrl, regionalOrgCode: orgCode });
       showToast?.('后台接入参数已保存并生效', 'success');
     } catch (error) {
-      regionalConnectResult.value = { success: false, message: formatRegionalConnectionError(baseUrl, error) };
+      regionalConnectResult.value = {
+        success: false,
+        message: `接入参数已保存，连接失败。${formatRegionalConnectionError(baseUrl, error)}`,
+      };
       trackError('regional_connection_reinitialize_failed', error, { regionalBaseUrl: baseUrl, regionalOrgCode: orgCode });
-      showToast?.('接入参数已保存，但后台当前不可达', 'info');
+      showToast?.('接入参数已保存，连接失败', 'info');
     }
 
     await applyAlwaysOnTop();
@@ -194,16 +190,17 @@ async function testRegionalConnection(): Promise<void> {
     trackClick('settings_regional_test', { success: true, regionalBaseUrl: baseUrl, regionalOrgCode: orgCode });
     updateSavedSnapshot();
   } catch (error) {
-    regionalConnectResult.value = { success: false, message: formatRegionalConnectionError(baseUrl, error) };
+    const message = `测试 ${baseUrl} 失败。${formatRegionalConnectionError(baseUrl, error)}`;
     trackError('settings_regional_test_failed', error, { regionalBaseUrl: baseUrl, regionalOrgCode: orgCode });
     saveRegionalConnectionConfig({ baseUrl: previousConfig.baseUrl, orgCode: previousConfig.orgCode });
+    await loadConnectionSettings();
+    updateSavedSnapshot();
+    regionalConnectResult.value = { success: false, message };
     try {
       await reinitializeRegionalRuntime({ skipDataSync: true, skipAuditLog: true });
     } catch {
       // 保留原始连通性错误；旧配置也不可达时由后续业务请求继续提示。
     }
-    await loadConnectionSettings();
-    updateSavedSnapshot();
   } finally {
     testingRegionalConnection.value = false;
   }
@@ -211,18 +208,18 @@ async function testRegionalConnection(): Promise<void> {
 
 onMounted(async () => {
   await loadConnectionSettings();
+  if (isRegionalInitialized()) {
+    regionalConnectResult.value = {
+      success: true,
+      message: `已连接服务端，机构编码 ${regionalOrgCode.value}，设备编码 ${regionalDeviceCode.value}`,
+    };
+  }
   alwaysOnTop.value = localStorage.getItem('ALWAYS_ON_TOP') !== 'false';
   loadVoiceRecordingDir();
   await hydrateAudioInputDevicesOnMount();
   updateSavedSnapshot();
   markSettingsLoaded();
   navigator.mediaDevices?.addEventListener?.('devicechange', handleAudioDeviceChange);
-  if (getCachedBootstrap()) {
-    regionalConnectResult.value = {
-      success: true,
-      message: `已连接服务端，机构编码 ${regionalOrgCode.value}，设备编码 ${regionalDeviceCode.value}`,
-    };
-  }
 });
 
 onUnmounted(() => {

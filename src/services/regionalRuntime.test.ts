@@ -138,4 +138,21 @@ describe('regionalRuntime feature-usage privacy bootstrap', () => {
     expectLegacyStorageSanitized(storage);
     expect(mocks.startAuditUploader).not.toHaveBeenCalled();
   });
+
+  it('reports a mandatory update to a settings connection test before registering', async () => {
+    mocks.checkForceUpdateRequired.mockResolvedValue({
+      currentVersion: '1.3.9', required: true, message: '请先更新客户端',
+    });
+    const { reinitializeRegionalRuntime } = await import('./regionalRuntime');
+    await expect(reinitializeRegionalRuntime({ skipDataSync: true })).rejects.toThrow('请先更新客户端');
+    expect(mocks.initializeRegionalClient).not.toHaveBeenCalled();
+  });
+
+  it('rejects a settings connection test if the server returned no bootstrap', async () => {
+    mocks.checkForceUpdateRequired.mockResolvedValue({ currentVersion: '1.3.9', required: false });
+    mocks.initializeRegionalClient.mockResolvedValue(null);
+    const { reinitializeRegionalRuntime } = await import('./regionalRuntime');
+    await expect(reinitializeRegionalRuntime()).rejects.toThrow('启动配置');
+    expect(mocks.startAuditUploader).not.toHaveBeenCalled();
+  });
 });
