@@ -6,7 +6,7 @@
 
 ## 白云分支站点能力差异
 
-- 白云分支不启用药品卡片说明书浮窗和知识库“药品说明书”页签，不请求 `/v1/knowledge/drug-instructions/*`；`features/knowledge` 只保留机构资料与人卫知识。
+- 华为云安全分支的 `features/knowledge` 提供机构资料与人卫知识，药品卡片沿用治疗模块。
 - 白云分支不启用萧山慢病检查检验提醒，慢病复诊生成不请求 `/v1/client/chronic-disease/examination-recommendations/query`，也不生成默认未选的检查/检验候选；通用检查/检验与医生明确医嘱仍走原治疗链路。
 - 上述能力在其他分支保留；本分支不新增站点开关或运行时分支判断。
 

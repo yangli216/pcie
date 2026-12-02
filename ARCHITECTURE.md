@@ -6,7 +6,7 @@
 
 ## 白云分支站点能力差异（2026-11-05）
 
-`白云` 分支是独立站点交付线，不启用萧山两慢病一体化检查检验提醒和药品说明书入口。慢病复诊配药生成不再请求 `/v1/client/chronic-disease/examination-recommendations/query`，也不读取本次实时目录生成默认未选的检查/检验候选；结果页不挂载 `ChronicExaminationReminderPanel`。共享结果页与独立治疗方案中的药品卡不再挂载 `DrugInstructionPopover`，知识库工作台只保留机构资料与人卫知识，不请求 `/v1/knowledge/drug-instructions/*`。上述能力在其他分支保留，本分支不新增站点开关、Git 分支运行时判断或额外基础设施。
+`白云` 分支是独立站点交付线，不启用萧山两慢病一体化检查检验提醒和药品说明书入口。慢病复诊配药生成不再请求 `/v1/client/chronic-disease/examination-recommendations/query`，也不读取本次实时目录生成默认未选的检查/检验候选；结果页不挂载 `ChronicExaminationReminderPanel`。华为云安全分支已移除说明书客户端与服务端查询接口。知识库工作台提供机构资料与人卫知识。上述能力在其他分支保留，本分支不新增站点开关、Git 分支运行时判断或额外基础设施。
 
 通用检查/检验入口、医生明确医嘱、近90天历史开药记录、药品匹配/说明理由、药房/库存、用法编辑、复诊范围、单次模型回合和医生确认/回写均继续可用。`recommendationPolicy.allowedTreatmentTypes` 在慢病复诊中保持 `['medicine']`，但 `sourceType === 'explicit'` 的医生明确检查/检验医嘱不受该列表过滤。
 
