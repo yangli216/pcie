@@ -1,13 +1,146 @@
 import { describe, expect, it } from 'vitest';
+import missingWrapper from './__fixtures__/missing-event-wrapper.ndjson?raw';
 import {
   applyVoiceIntentStreamEvent,
   createVoiceIntentStreamAccumulator,
   createVoiceIntentStreamParser,
   sanitizeExplicitTreatmentHints,
   sanitizeVoiceExtractionTreatmentSections,
+  type VoiceIntentStreamEvent,
 } from './voiceIntentStream';
 
 describe('voiceIntentStream', () => {
+  it.each([
+    '```json\n{"event":"record_core","data":{}}\n{"event":"done","data":{}}\n```',
+    '[\n{"event":"record_core","data":{}},\n{"event":"done","data":{}}\n]',
+  ])('retains complete fenced and multiline array event responses', text => {
+    const events: string[] = [];
+    const parser = createVoiceIntentStreamParser(event => events.push(event.event));
+    for (const character of text) parser.push(character);
+    parser.flush();
+    expect(events).toEqual(['record_core', 'done']); expect(parser.issues).toEqual([]);
+  });
+  it.each([1, 7, 1024])('recovers the configured model missing-envelope response across %s-character chunks without losing later partitions', size => {
+    const accumulator = createVoiceIntentStreamAccumulator();
+    const parser = createVoiceIntentStreamParser(event => applyVoiceIntentStreamEvent(accumulator, event));
+    for (let i = 0; i < missingWrapper.length; i += size) parser.push(missingWrapper.slice(i, i + size));
+    parser.flush();
+    expect(parser.issues.map(issue => issue.kind)).toEqual(Array(3).fill('closed-event-wrapper'));
+    expect(parser.issues.every(issue => missingWrapper.includes(issue.raw))).toBe(true);
+    expect(accumulator.payload.recordDraft?.chiefComplaint).toBe('咳嗽、感冒2天');
+    expect(accumulator.payload.recordDraft?.templateChapterFieldValues?.['现病史']).toHaveProperty('现病史文本');
+    expect(accumulator.readySections).toContain('record_core');
+    expect(accumulator.readySections).toContain('diagnoses');
+    expect(accumulator.readySections).toContain('recommendation_plan');
+    expect(accumulator.readySections).toContain('record_extra');
+  });
+
+  it.each(['{"event":"template_chapter","data":{"chapterId":"history","fieldValues":{"x":"unfinished',
+    '{"event":"template_chapter","data":{"chapterId":"history","fieldValues":{"x":',
+    '{"event":"template_chapter","data":{"chapterId":"history","fieldValues":{'])('preserves an unrecoverable frame and still delivers the next independent event: %s', raw => {
+    const events: string[] = [];
+    const parser = createVoiceIntentStreamParser(event => events.push(event.event));
+    parser.push(raw + '\n{"event":"record_core","data":{"chiefComplaint":"咳嗽"}}\n'); parser.flush();
+    expect(parser.issues).toEqual([{ kind: 'malformed-event', raw }]);
+    expect(events).toEqual(['record_core']);
+  });
+
+  it.each([1, 13, 1024])('recovers complete event values and preserves the original frames across %i-character chunks', size => {
+    const rawFrames = [
+      "{'event':'record_core',data:{chiefComplaint:'咳嗽2天'}}",
+      '{"event":"history_context","data":{"personalHistory":"无" "familyHistory":"未知"}}',
+      '{"event":"diagnoses","data":[{"name":"合成诊断"},]}',
+      '{"event":"done","data":false,}',
+    ];
+    const events: VoiceIntentStreamEvent[] = [];
+    const parser = createVoiceIntentStreamParser(event => events.push(event));
+    const stream = rawFrames.join('\r\n');
+    for (let index = 0; index < stream.length; index += size) {
+      parser.push(stream.slice(index, index + size));
+    }
+    parser.flush();
+
+    expect(events).toEqual([
+      { event: 'record_core', data: { chiefComplaint: '咳嗽2天' } },
+      { event: 'history_context', data: { personalHistory: '无', familyHistory: '未知' } },
+      { event: 'diagnoses', data: [{ name: '合成诊断' }] },
+      { event: 'done', data: false },
+    ]);
+    expect(parser.issues).toEqual(rawFrames.map(raw => ({ kind: 'repaired-event-syntax', raw })));
+  });
+
+  it('preserves quotes, punctuation and escapes in complete field values on strict and recovered frames', () => {
+    const events: VoiceIntentStreamEvent[] = [];
+    const parser = createVoiceIntentStreamParser(event => events.push(event));
+    const event = {
+      event: 'record_core',
+      data: { chiefComplaint: `含引号 "及'"、反斜线 \\、换行\n及分隔符 ,:[]{}` },
+    };
+    const strict = JSON.stringify(event);
+    const trailingComma = strict.slice(0, -1) + ',}';
+    for (const character of strict + '\n' + trailingComma) parser.push(character);
+    parser.flush();
+
+    expect(events).toEqual([event, event]);
+    expect(parser.issues).toEqual([{ kind: 'repaired-event-syntax', raw: trailingComma }]);
+  });
+
+  it('keeps line-leading event-shaped objects inside a valid data array', () => {
+    const raw = '{"event":"diagnoses","data":[\n  {"event":"done","data":{}},\n  {"event":"record_core","data":false}\n]}';
+    const events: VoiceIntentStreamEvent[] = [];
+    const parser = createVoiceIntentStreamParser(event => events.push(event));
+    for (const character of raw) parser.push(character);
+    parser.flush();
+
+    expect(events).toEqual([JSON.parse(raw)]);
+    expect(parser.issues).toEqual([]);
+  });
+
+  it('waits for the end of the stream before closing a final event envelope', () => {
+    const raw = '{"event":"template_chapter","data":{"chapterId":"history","fieldValues":{"x":"已有记录"}}';
+    const events: VoiceIntentStreamEvent[] = [];
+    const parser = createVoiceIntentStreamParser(event => events.push(event));
+    parser.push(raw);
+    expect(events).toEqual([]);
+    expect(parser.issues).toEqual([]);
+    parser.flush();
+
+    expect(events).toEqual([{ event: 'template_chapter', data: { chapterId: 'history', fieldValues: { x: '已有记录' } } }]);
+    expect(parser.issues).toEqual([{ kind: 'closed-event-wrapper', raw }]);
+  });
+
+  it.each([
+    '{"event":"diagnoses","data":[{"code":}]}',
+    '{"event":"record_core","data":{"count" 5}}',
+    '{"event":"record_core","data":{主诉:"咳嗽"}}',
+    '{"event":"record_core","data":{"主诉":咳嗽}}',
+    '{"event":"record_core","data":{"主诉" "咳嗽"}}',
+    '{“event”:“record_core”,“data”:{“主诉”:“咳嗽”}}',
+    '{"event":"record_core","data":{"chiefComplaint":"头痛","chiefComplaint":"胸痛",}}',
+    '{"event":"record_core","data":{"chiefComplaint":"半句',
+    '{"event":"diagnoses","data":[{"name":"合成诊断"}',
+    '{"event":"diagnoses","data":[],"extra":true,}',
+    '{"event":"unknown_event","data":[],}',
+  ])('preserves the malformed event and isolates it from the following recovered event: %s', raw => {
+    const events: VoiceIntentStreamEvent[] = [];
+    const parser = createVoiceIntentStreamParser(event => events.push(event));
+    const following = '{"event":"done","data":{},}';
+    for (const character of raw + '\n' + following) parser.push(character);
+    parser.flush();
+
+    expect(events).toEqual([{ event: 'done', data: {} }]);
+    expect(parser.issues).toEqual([
+      { kind: 'malformed-event', raw },
+      { kind: 'repaired-event-syntax', raw: following },
+    ]);
+  });
+  it('propagates a result handler failure instead of treating it as malformed JSON', () => {
+    const failure = new Error('synthetic result application failed');
+    let events = 0;
+    const parser = createVoiceIntentStreamParser(() => { events += 1; throw failure; });
+    expect(() => parser.push('{"event":"record_core","data":{"chiefComplaint":"咳嗽、感冒2天"}}\n{"event":"done","data":{}}\n')).toThrow(failure);
+    expect(events).toBe(1);
+  });
   it('parses chunked NDJSON events and builds a compatible extraction payload', () => {
     const accumulator = createVoiceIntentStreamAccumulator();
     const parser = createVoiceIntentStreamParser((event) => applyVoiceIntentStreamEvent(accumulator, event));

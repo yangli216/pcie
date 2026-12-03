@@ -89,6 +89,8 @@ it('registers after configuration, then signs the first chat after restart with 
   await createRegionalSSE(chatPath, chat, onChunk);
   expect(paths).toEqual(['/v1/client/register', '/v1/client/bootstrap', chatPath]);
   expect(onChunk).toHaveBeenCalledWith('收到');
+  const consumerError = new Error('synthetic chunk consumer failure');
+  await expect(createRegionalSSE(chatPath, chat, () => { throw consumerError; })).rejects.toThrow(consumerError.message);
 });
 
 it('uses one device key for concurrent registration, HTTP and WebSocket signing', async () => {

@@ -1099,38 +1099,42 @@ export function useVoiceIntentRecognition() {
       } catch (streamError) {
         timing?.mark('llm_stream_failed');
         streamParser.flush();
-        const hasUsablePartial = ['record_core', 'diagnoses', 'recommendation_plan']
-          .every((section) => streamAccumulator.readySections.includes(section as ClinicalResultGenerationSection));
-        if (hasUsablePartial) {
-          console.warn('[VoiceIntent] Streaming extraction ended after usable sections; preserving partial result', streamError);
-        } else {
-          console.warn('[VoiceIntent] Streaming extraction failed before usable sections, falling back once', streamError);
-          timing?.mark('fallback_started');
-          rawOutput = await chat(
-            messages,
-            undefined,
-            { maxRetries: 0, initialDelay: 0, maxDelay: 0, backoffMultiplier: 1 },
-            undefined,
-            traceConfig,
-          );
-          timing?.mark('fallback_completed');
-          earlierChapterTexts = streamAccumulator.payload.recordDraft?.templateChapterTexts;
-          earlierChapterFields = streamAccumulator.payload.recordDraft?.templateChapterFieldValues;
-          streamAccumulator = createVoiceIntentStreamAccumulator();
-          streamParser = createVoiceIntentStreamParser((event) => {
-            applyVoiceIntentStreamEvent(streamAccumulator, event);
-          });
-          streamParser.push(rawOutput);
-        }
+        // A partial model response can be previewed but cannot complete or be replayed.
+        if (rawOutput.length) throw streamError;
+        console.warn('[VoiceIntent] Streaming extraction failed before usable sections, falling back once', streamError);
+        timing?.mark('fallback_started');
+        rawOutput = await chat(
+          messages,
+          undefined,
+          { maxRetries: 0, initialDelay: 0, maxDelay: 0, backoffMultiplier: 1 },
+          undefined,
+          traceConfig,
+        );
+        timing?.mark('fallback_completed');
+        earlierChapterTexts = streamAccumulator.payload.recordDraft?.templateChapterTexts;
+        earlierChapterFields = streamAccumulator.payload.recordDraft?.templateChapterFieldValues;
+        streamAccumulator = createVoiceIntentStreamAccumulator();
+        streamParser = createVoiceIntentStreamParser((event) => {
+          applyVoiceIntentStreamEvent(streamAccumulator, event);
+        });
+        streamParser.push(rawOutput);
       }
       streamParser.flush();
       timing?.mark('llm_output_chars', rawOutput.length);
+      if (streamAccumulator.eventCount > 0 && streamParser.issues.some(issue => issue.kind === 'malformed-event')) {
+        throw new Error('模型返回的部分病历分区格式不完整，已保留可解析内容，请重试。');
+      }
       timing?.mark('llm_stream_chunks', streamChunkCount);
       timing?.mark('llm_chunk_gap_max_ms', Math.round(maxChunkGapMs));
 
       let parsed: VoiceExtractionResult;
       let repairUsed = false;
-      let protocolWarnings = [...streamAccumulator.protocolWarnings];
+      const recoveryWarnings = streamParser.issues.flatMap(({ kind }) => {
+        if (kind === 'closed-event-wrapper') return ['已恢复 NDJSON 事件外层结束括号，原始输出保留供追溯'];
+        if (kind === 'repaired-event-syntax') return ['已恢复 NDJSON 事件格式并核对原始键值，原始输出保留供追溯'];
+        return [];
+      });
+      let protocolWarnings = [...streamAccumulator.protocolWarnings, ...recoveryWarnings];
       const hasRequiredStreamSections = ['record_core', 'diagnoses', 'recommendation_plan']
         .every((section) => streamAccumulator.readySections.includes(section as ClinicalResultGenerationSection));
       if (streamAccumulator.eventCount > 0 && hasRequiredStreamSections) {
@@ -1141,7 +1145,7 @@ export function useVoiceIntentRecognition() {
         endRepair?.();
         parsed = repaired.payload;
         repairUsed = repaired.repairUsed;
-        protocolWarnings = repaired.warnings;
+        protocolWarnings = [...recoveryWarnings, ...repaired.warnings];
       }
       if (protocolWarnings.length > 0) {
         console.warn('[VoiceIntent] Isolated malformed optional sections', { warnings: protocolWarnings });

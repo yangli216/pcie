@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { OUTPATIENT_EMR_PROMPT_VERSION } from '@features/outpatient-emr/lib/outpatientEmrPromptGenerator';
 import { syntheticFieldPolicy, syntheticReceipt } from '@/test/template-parsing/outpatientFieldPolicyFixture';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chat, chatFast, chatStream } from '@/services/llm';
+import * as operationTracker from '@/services/operationTracker';
 import * as snapshots from '@features/outpatient-emr/api/outpatientEmrTemplateSnapshotService';
 import {
   buildVoiceOutpatientEmrDraftAndDocument, getPreparedVoiceOutpatientTemplate, hashVoiceOutpatientRecognitionTemplate, matchesVoiceOutpatientRecognitionTemplate,
@@ -15,6 +16,10 @@ import templateHtml from '@/test/template-parsing/fixtures/his-internal-medicine
 import templateDefinition from '@/test/template-parsing/fixtures/his-internal-medicine-template.json?raw';
 import policyWire from '@/test/template-parsing/fixtures/outpatient-field-policy-wire.json';
 import { useVoiceIntentRecognition, type VoiceIntentProgress } from './useVoiceIntentRecognition';
+
+import missingWrapper from './__fixtures__/missing-event-wrapper.ndjson?raw';
+import { medicalDataService } from '@/services/medicalData';
+import { assessDiagnosisCatalogMatch } from '@/services/diagnosisCatalogMatch';
 
 vi.mock('@/services/llm', () => ({ chat: vi.fn(), chatStream: vi.fn(), chatFast: vi.fn() }));
 vi.mock('@/services/aliyunSpeech', () => ({ isTestModeEnabled: () => false }));
@@ -48,7 +53,65 @@ beforeEach(() => {
   }));
 });
 
+afterEach(() => vi.restoreAllMocks());
+
 describe('first-pass voice recognition with a bound outpatient template', () => {
+  it.each(['interrupted', 'malformed'])('preserves the original response and refuses completion when a stream is %s', async failure => {
+    const errorTracker = vi.spyOn(operationTracker, 'trackError').mockImplementation(() => {});
+    const frames = [
+      '{"event":"record_core","data":{"chiefComplaint":"合成咳嗽"}}',
+      '{"event":"diagnoses","data":[]}',
+      '{"event":"recommendation_plan","data":{"mode":"explicit_only"}}',
+    ];
+    const partial = '{"event":"template_chapter","data":{"text":"半句';
+    vi.mocked(chatStream).mockImplementation(async (_messages, onChunk) => {
+      for (const frame of frames) onChunk(frame + '\n');
+      if (failure === 'interrupted') throw new Error('合成流已中断');
+      onChunk(partial);
+    });
+    const recognition = useVoiceIntentRecognition();
+    const result = await recognition.processTranscript('合成咳嗽', { skipTranscriptTestCache: true });
+    expect(result).toBeNull();
+    expect(recognition.processingError.value).toContain(failure === 'interrupted' ? '流已中断' : '分区格式不完整');
+    expect(globalThis).toHaveProperty('__voiceIntentDebug__.rawOutput',
+      frames.join('\n') + '\n' + (failure === 'malformed' ? partial : ''));
+    expect(chatStream).toHaveBeenCalledOnce();
+    expect(chat).not.toHaveBeenCalled();
+    expect(errorTracker).toHaveBeenCalledOnce();
+  });
+
+  it('uses locally repaired event fields in a completed voice recognition', async () => {
+    const frames = [
+      "{'event':'record_core','data':{'chiefComplaint':'合成咳嗽'}}",
+      '{"event":"diagnoses" "data":[]}',
+      '{"event":"recommendation_plan","data":{"mode":"explicit_only"}}',
+      '{"event":"done","data":{}}',
+    ];
+    vi.mocked(chatStream).mockImplementation(async (_messages, onChunk) => {
+      for (const frame of frames) onChunk(frame + '\n');
+    });
+    const result = await useVoiceIntentRecognition().processTranscript('合成咳嗽', { skipTranscriptTestCache: true });
+    expect(result?.generation?.status).toBe('complete');
+    expect(result?.chiefComplaint).toBe('合成咳嗽');
+    expect(chatStream).toHaveBeenCalledOnce();
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('completes the captured model response after missing event-envelope braces without another AI request', async () => {
+    vi.mocked(medicalDataService.assessDiagnosisMatch).mockImplementation((queryName, context) =>
+      assessDiagnosisCatalogMatch({ queryName, icdCode: context?.icdCode, catalog: [] }));
+    vi.mocked(chatStream).mockImplementation(async (_messages, onChunk) => {
+      for (let i = 0; i < missingWrapper.length; i += 7) onChunk(missingWrapper.slice(i, i + 7));
+    });
+    const partials: VoiceIntentProgress[] = [];
+    const result = await useVoiceIntentRecognition().processTranscript('咳嗽、感冒2天', {
+      onProgress: value => partials.push(value), skipTranscriptTestCache: true,
+    });
+    expect(result?.generation?.status).toBe('complete');
+    expect(result?.chiefComplaint).toBe('咳嗽、感冒2天');
+    expect(partials.some(value => value.readySections.includes('diagnoses'))).toBe(true);
+    expect(chatStream).toHaveBeenCalledOnce(); expect(chat).not.toHaveBeenCalled();
+  });
   it('uses the saved rule in the ordinary voice stream and keeps the registration note as reference only', async () => {
     vi.mocked(snapshots.resolveOutpatientEmrTemplateSnapshot).mockRestore();
     vi.mocked(regional.regionalPost).mockResolvedValue(policyWire.configured);

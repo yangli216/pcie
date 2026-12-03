@@ -1644,6 +1644,10 @@ describe('useWindowManagement', () => {
 
 ### 普通语音控制台耗时探针（2026-09-22）
 
+普通语音 NDJSON 以单条事件为恢复单位。严格 JSON 优先，合法对象、事件数组和代码围栏沿用同一解析入口。对于坏事件，客户端使用 Python `json_repair` 的 TypeScript 移植生成候选，并以 Dify 1.20.0 使用的 `json-repair==0.60.1` 作样本对照。仅接收单个已知 `event` 和 `data` 组成的对象，核对候选的键、值和内层容器与原文一致。可接受的格式差异包括键的引号、单引号、成员间分隔符和最外层的一个结束括号。所有修复保留原文与恢复标记。
+
+WebView 使用 `@yarmu/json-repair@1.0.2` 的内存解析器。该移植与 Python 在部分中文异常输入上的结果有差异，例如未引用的中文键、中文键值间缺少冒号。候选丢字段、丢值或修改值时保留原文并报告坏事件。未闭合的值和内层容器同样保留为坏事件。已收到的独立分区可继续预览，流中存在有效分区与坏事件时整轮报告未完成。缺少必要分区时保留既有整份结果解析入口。传输超时、中断及消费回调错误仍按请求生命周期处理。[Dify 解析入口](https://github.com/langgenius/dify/blob/7bef4e1b2dc21b2c694d3243425dd3fa6288f916/api/core/llm_generator/output_parser/structured_output.py#L286-L325) · [TypeScript 移植来源](https://github.com/iceyarmu/json_repair/blob/643dcc5e63c16711fd270104fa39971295cdc8d7/ts/README.md)
+
 `features/voice-consultation/model/voiceTimingTracker.ts` 提供独立观测 controller，以 `performance.now()` 记录确认、窗口就绪、模型首包、NDJSON 分区、同步构建、明确医嘱匹配和治疗处理；`useVoiceTimingPresentation.ts` 在 Vue DOM 更新后观测病历/正式诊断与初始结果就绪。仅当前普通语音轮次可写入，旧请求、缓存恢复和其他渠道不得混入；模型流结束与页面/治疗完成分别计时，DOM 更新不宣称为浏览器实际绘制。
 
 控制台统一 `[VoiceTiming]` 前缀，逐项使用纯文本输出；结束时用单条多行“截图汇总”集中显示总耗时、分区到达、关键 span 及计算耗时，不使用需手动展开的对象或表格。未记录的阶段显示“未记录”，不得当作零；相邻节点间隔不解释为并行任务独占耗时，同步计算与异步阶段以独立 span 记录。仅保留一个轮次与有限条技术指标，不记录患者标识、转写文本、诊断或药品内容，不进入回写契约、不新增 store、不增加模型请求。日志失败不得影响业务，正式构建也保留输出。

@@ -202,6 +202,7 @@ export function createRegionalSSE(
               resolve();
               return;
             }
+            let content: string;
             try {
               const json = JSON.parse(dataStr);
               const errorMessage = json?.error?.message || json?.message;
@@ -214,9 +215,9 @@ export function createRegionalSSE(
                 ));
                 return;
               }
-              const content = json.choices?.[0]?.delta?.content || '';
-              if (content) onChunk(content);
-            } catch { /* skip malformed SSE */ }
+              content = json.choices?.[0]?.delta?.content || '';
+            } catch { continue; }
+            if (content) onChunk(content);
           }
         }
         if (receivedDone) {

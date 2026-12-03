@@ -1,0 +1,12 @@
+{"event":"template_chapter","data":{"chapterId":"主诉","fieldValues":{"主诉文本":"咳嗽、感冒2天"}}}
+{"event":"template_chapter","data":{"chapterId":"现病史","fieldValues":{"现病史文本":"患者2天前无明显诱因出现咳嗽、感冒症状，症状持续，无明显缓解。否认发热、胸痛、呼吸困难等其他伴随症状。"}}
+{"event":"template_chapter","data":{"chapterId":"既往史","fieldValues":{"有无1":"2","有无2":"2","有无3":"2","有无4":"2","有无5":"2","有无6":"2","有无7":"2","有无8":"2","有无9":"2"}}
+{"event":"template_chapter","data":{"chapterId":"体格检查","fieldValues":{"身高":"","体重":"","BMI":"","体温":"","呼吸":"","脉搏":"","收缩压":"","舒张压":"","空腹血糖":"","随机血糖":"","其他体格检查":""}}
+{"event":"record_core","data":{"chiefComplaint":"咳嗽、感冒2天","historyOfPresentIllness":"患者2天前无明显诱因出现咳嗽、感冒症状，症状持续，无明显缓解。否认发热、胸痛、呼吸困难等其他伴随症状。","symptoms":["咳嗽","感冒"],"negativeSymptoms":["发热","胸痛","呼吸困难"]}}
+{"event":"history_context","data":{"pastMedicalHistory":"","allergyHistory":"","currentMedicationHistory":"","personalHistory":"","menstrualHistory":"","maritalReproductiveHistory":""}}
+{"event":"diagnoses","data":[{"name":"上呼吸道感染","code":"J06.900","clinicalRole":"current_diagnosis","diagnosisKind":"disease","evidenceText":"患者2天前无明显诱因出现咳嗽、感冒症状，症状持续，无明显缓解。否认发热、胸痛、呼吸困难等其他伴随症状。","evidenceScope":"current_visit","currentVisitEvidenceText":"患者2天前无明显诱因出现咳嗽、感冒症状，症状持续，无明显缓解。否认发热、胸痛、呼吸困难等其他伴随症状。","sourceType":"inferred","rationale":"根据患者的主诉和现病史，考虑为上呼吸道感染。","confidence":"medium","suggestionType":"formal","missingInformation":""}]}
+{"event":"recommendation_plan","data":{"mode":"diagnostic_first","recommendNow":["lab_test"],"defer":[],"skip":[],"reason":"需要进一步的实验室检查以确认诊断。","resumeCondition":"report_available","confidence":"medium"}}
+{"event":"record_suggestions","data":[{"field":"historyOfPresentIllness","question":"患者是否有发热、胸痛、呼吸困难等其他伴随症状？","negativeRecordText":"否认发热、胸痛、呼吸困难等其他伴随症状。","rationale":"排除其他严重疾病的可能性。","priority":"general"}]}
+{"event":"explicit_orders","data":[]}
+{"event":"record_extra","data":{"familyHistory":"","physicalExam":"","treatmentPlan":"","healthEducation":"建议患者多休息，多饮水，注意保暖，避免受凉。如症状加重或持续不缓解，应及时复诊。"}}
+{"event":"done","data":{"error":false,"message":""}}

@@ -5,6 +5,8 @@ import type {
   VoiceRecommendationPlan,
 } from '@/prompts';
 import type { ClinicalResultGenerationSection } from '@features/clinical-result';
+import { repairJsonValue } from './jsonRepair';
+import { verifyEventRepair } from './verifyEventRepair';
 
 export type VoiceIntentStreamEventName = ClinicalResultGenerationSection | 'template_chapter' | 'done';
 
@@ -141,22 +143,22 @@ function findCompleteJsonValue(source: string): CompleteJsonValue | null {
   if (startIndex < 0) return null;
 
   const stack: string[] = [];
-  let inString = false;
+  let quote = '';
   let escaped = false;
   for (let index = startIndex; index < source.length; index += 1) {
     const char = source[index];
-    if (inString) {
+    if (quote) {
       if (escaped) {
         escaped = false;
       } else if (char === '\\') {
         escaped = true;
-      } else if (char === '"') {
-        inString = false;
+      } else if (char === quote) {
+        quote = '';
       }
       continue;
     }
-    if (char === '"') {
-      inString = true;
+    if (char === '"' || char === "'") {
+      quote = char;
       continue;
     }
     if (char === '{' || char === '[') {
@@ -183,31 +185,72 @@ function findCompleteJsonValue(source: string): CompleteJsonValue | null {
 
 export function createVoiceIntentStreamParser(onEvent: (event: VoiceIntentStreamEvent) => void) {
   let buffer = '';
+  const issues: { kind: 'closed-event-wrapper' | 'repaired-event-syntax' | 'malformed-event'; raw: string }[] = [];
 
-  function drain(): void {
+  function recoverEvent(raw: string): void {
+    let value: unknown;
+    try {
+      value = repairJsonValue(raw);
+    } catch {
+      issues.push({ kind: 'malformed-event', raw });
+      return;
+    }
+    if (isObject(value) && Object.keys(value).length === 2
+      && Object.prototype.hasOwnProperty.call(value, 'data')
+      && Object.prototype.hasOwnProperty.call(value, 'event')
+      && EVENT_NAMES.has(value.event as VoiceIntentStreamEventName)) {
+      const kind = verifyEventRepair(raw, value);
+      if (kind) {
+        issues.push({ kind, raw });
+        parseEventValue(value).forEach(onEvent);
+        return;
+      }
+    }
+    issues.push({ kind: 'malformed-event', raw });
+  }
+
+  function drain(final = false): void {
     while (buffer) {
+      buffer = buffer.trimStart();
       const complete = findCompleteJsonValue(buffer);
+      const nextEvent = /\r?\n[ \t]*\{[ \t]*(?:"event"|'event'|event)[ \t]*:/u.exec(buffer);
+      const start = buffer.search(/[\[{]/u);
+      const eventEnvelope = start >= 0 && /^\{\s*(?:"event"|'event'|event)\s*:/u.test(buffer.slice(start));
+      if (eventEnvelope && nextEvent && nextEvent.index > start && (!complete || nextEvent.index < complete.endIndex)) {
+        const raw = buffer.slice(0, nextEvent.index);
+        // A nested value can itself begin with {"event": on a new line.
+        // Keep waiting while that is a possible continuation of the first frame.
+        const mayBeNested = /[:,\[]\s*$/u.test(raw);
+        if (!complete && mayBeNested && !final) return;
+        if (!mayBeNested || !complete) {
+          buffer = buffer.slice(nextEvent.index).trimStart();
+          recoverEvent(raw);
+          continue;
+        }
+      }
       if (!complete) {
         const openerIndex = buffer.search(/[\[{]/u);
         if (openerIndex > 0) buffer = buffer.slice(openerIndex);
         return;
       }
       buffer = buffer.slice(complete.endIndex);
-      try {
-        parseEventValue(JSON.parse(complete.candidate) as unknown).forEach(onEvent);
-      } catch {
-        // 只丢弃当前已闭合但非法的候选，继续寻找后续合法事件。
-      }
+      let value: unknown;
+      try { value = JSON.parse(complete.candidate); }
+      catch { recoverEvent(complete.candidate); continue; }
+      // Processing/rendering failures are not JSON failures and must reach the caller.
+      parseEventValue(value).forEach(onEvent);
     }
   }
 
   return {
+    get issues() { return issues; },
     push(chunk: string): void {
       buffer += chunk;
       drain();
     },
     flush(): void {
-      drain();
+      drain(true);
+      if (buffer.search(/[\[{]/u) >= 0) recoverEvent(buffer);
       buffer = '';
     },
   };

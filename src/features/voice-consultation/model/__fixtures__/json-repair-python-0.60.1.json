@@ -1,0 +1,149 @@
+{
+  "package": "json-repair",
+  "version": "0.60.1",
+  "function": "json_repair.loads",
+  "cases": [
+    {
+      "case": "strict",
+      "raw": "{\"event\":\"record_core\",\"data\":{\"text\":\"咳嗽\"}}",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "咳嗽"
+        }
+      }
+    },
+    {
+      "case": "wrapper",
+      "raw": "{\"event\":\"record_core\",\"data\":{\"text\":\"咳嗽\"}",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "咳嗽"
+        }
+      }
+    },
+    {
+      "case": "singleQuote",
+      "raw": "{'event':'record_core','data':{'text':'咳嗽'}}",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "咳嗽"
+        }
+      }
+    },
+    {
+      "case": "missingComma",
+      "raw": "{\"event\":\"record_core\" \"data\":{\"text\":\"咳嗽\"}}",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "咳嗽"
+        }
+      }
+    },
+    {
+      "case": "unquotedKey",
+      "raw": "{event:\"record_core\",data:{text:\"咳嗽\"}}",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "咳嗽"
+        }
+      }
+    },
+    {
+      "case": "fenced",
+      "raw": "```json\n{\"event\":\"record_core\",\"data\":{\"text\":\"咳嗽\"}}\n```",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "咳嗽"
+        }
+      }
+    },
+    {
+      "case": "incompleteString",
+      "raw": "{\"event\":\"record_core\",\"data\":{\"text\":\"咳",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "咳"
+        }
+      }
+    },
+    {
+      "case": "incompleteValue",
+      "raw": "{\"event\":\"record_core\",\"data\":{\"text\":",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": ""
+        }
+      }
+    },
+    {
+      "case": "incompleteData",
+      "raw": "{\"event\":\"record_core\",\"data\":",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": ""
+      }
+    },
+    {
+      "case": "incompleteArray",
+      "raw": "{\"event\":\"diagnoses\",\"data\":[{\"name\":\"咳嗽\"}",
+      "pythonLoads": {
+        "event": "diagnoses",
+        "data": [
+          {
+            "name": "咳嗽"
+          }
+        ]
+      }
+    },
+    {
+      "case": "twoValues",
+      "raw": "{\"event\":\"done\",\"data\":{}}\n{\"event\":\"diagnoses\",\"data\":[]}",
+      "pythonLoads": [
+        {
+          "event": "done",
+          "data": {}
+        },
+        {
+          "event": "diagnoses",
+          "data": []
+        }
+      ]
+    },
+    {
+      "case": "incompleteNumber",
+      "raw": "{\"event\":\"record_core\",\"data\":{\"score\":1e}}",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "score": 1
+        }
+      }
+    },
+    {
+      "case": "incompleteLiteral",
+      "raw": "{\"event\":\"record_core\",\"data\":{\"text\":nul}}",
+      "pythonLoads": {
+        "event": "record_core",
+        "data": {
+          "text": "nul"
+        }
+      }
+    },
+    {
+      "case": "prefix",
+      "raw": "<think>\n{}\n</think>\n{\"event\":\"done\",\"data\":{}}",
+      "pythonLoads": {
+        "event": "done",
+        "data": {}
+      }
+    }
+  ]
+}
