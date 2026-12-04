@@ -1,6 +1,6 @@
 import { getCachedBootstrap } from './regionalClient';
 
-export type SpeechProvider = 'aliyun-dashscope' | 'openai-compatible' | 'funasr-websocket';
+export type SpeechProvider = 'aliyun-dashscope' | 'openai-compatible' | 'funasr-websocket' | 'ant-asr-realtime';
 
 export interface SpeechConfig {
   provider: SpeechProvider;
@@ -17,13 +17,14 @@ export const DEFAULT_SPEECH_CONFIG: SpeechConfig = {
 };
 
 function normalizeSpeechProvider(raw?: string | null): SpeechProvider {
+  if (raw === 'ant-asr-realtime') return raw;
   if (raw === 'openai-compatible') return 'openai-compatible';
   if (raw === 'funasr-websocket' || raw === 'funasr') return 'funasr-websocket';
   return 'aliyun-dashscope';
 }
 
 export function supportsRealtimeSpeech(provider: SpeechProvider): boolean {
-  return provider === 'aliyun-dashscope' || provider === 'funasr-websocket';
+  return provider === 'aliyun-dashscope' || provider === 'funasr-websocket' || provider === 'ant-asr-realtime';
 }
 
 export function getSpeechConfig(): SpeechConfig {
@@ -32,6 +33,7 @@ export function getSpeechConfig(): SpeechConfig {
   return {
     provider,
     model: bootstrap?.speech?.model
+      || (provider === 'ant-asr-realtime' ? 'ant-asr' : '')
       || (provider === 'openai-compatible'
         ? bootstrap?.llm?.audioModel || 'whisper-1'
         : provider === 'funasr-websocket'

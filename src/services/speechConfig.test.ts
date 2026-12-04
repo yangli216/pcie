@@ -14,6 +14,11 @@ vi.mock('./regionalClient', () => ({
 import { getSpeechConfig, supportsRealtimeSpeech } from './speechConfig';
 
 describe('speech config', () => {
+  it('routes Ant ASR through signed regional streaming with its display model', () => {
+    state.bootstrap = { llm: { model: 'managed-model' }, speech: { provider: 'ant-asr-realtime' } };
+    expect(getSpeechConfig()).toEqual({ provider: 'ant-asr-realtime', model: 'ant-asr', sampleRate: 16000, format: 'pcm' });
+    expect(supportsRealtimeSpeech(getSpeechConfig().provider)).toBe(true);
+  });
   beforeEach(() => {
     state.bootstrap = null;
   });
