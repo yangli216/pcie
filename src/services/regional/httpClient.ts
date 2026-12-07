@@ -1,3 +1,4 @@
+import { createRequestControl } from '@shared/lib/requestControl';
 import { getActiveUpdateChannel } from '../updateConfig';
 import {
   getCurrentClientVersion,
@@ -221,24 +222,11 @@ export async function regionalGet<T>(path: string): Promise<T> {
   return regionalFetch<T>(path);
 }
 
-export async function regionalPost<T>(path: string, body: unknown, timeoutMs?: number): Promise<T> {
+export async function regionalPost<T>(path: string, body: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
   const options = { method: 'POST', body: JSON.stringify(body) };
-  if (timeoutMs === undefined) return regionalFetch<T>(path, options);
-
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const error = new Error(`后台请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒），请检查连接后重试`);
-      controller.abort(error);
-      reject(error);
-    }, timeoutMs);
-  });
-  try {
-    // Native device lookup/signing may not observe an abort. Settle the caller
-    // on time and check the signal before any subsequent network attempt.
-    return await Promise.race([regionalFetch<T>(path, options, true, true, controller.signal), timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
+  if (timeoutMs === undefined && !signal) return regionalFetch<T>(path, options);
+  const control = createRequestControl({ signal, timeoutMs,
+    timeoutMessage: `后台请求超时（超过 ${Math.round((timeoutMs ?? 180_000) / 1000)} 秒），请检查连接后重试` });
+  try { return await control.wait(regionalFetch<T>(path, options, true, true, control.signal)); }
+  finally { control.dispose(); }
 }

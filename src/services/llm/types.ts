@@ -35,6 +35,9 @@ export const DEFAULT_RETRY_CONFIG: RetryConfig = {
 };
 
 export interface LLMConfigOverride {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  streamIdleTimeoutMs?: number;
   /** End-to-end deadline per non-streaming signed POST, including response body. */
   nonStreamTimeoutMs?: number;
   configProfile?: 'default' | 'fast' | 'reviewer';

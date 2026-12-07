@@ -29,6 +29,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   close: [];
   cancel: [];
+  'retry-generation': [];
   'secondary-footer-action': [];
 }>();
 </script>
@@ -47,6 +48,7 @@ const emit = defineEmits<{
     :voice-outpatient-emr-context="props.voiceOutpatientEmrContext"
     @close="emit('close')"
     @cancel="emit('cancel')"
+    @retry-generation="emit('retry-generation')"
     @secondary-footer-action="emit('secondary-footer-action')"
   >
     <template #diagnosis-actions="slotProps">

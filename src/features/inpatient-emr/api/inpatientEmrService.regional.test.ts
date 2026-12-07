@@ -80,7 +80,7 @@ function assertSingleStreamingRequest() {
     enableSearch: false,
     traceId: 'SYN-AI-TRACE',
     sessionId: 'SYN-AI-SESSION',
-  }), expect.any(Function));
+  }), expect.any(Function), expect.any(AbortSignal), { idleTimeoutMs: undefined });
   expect(boundary.post.mock.calls.map(([path]) => path)).toEqual(['/v1/client/inpatient-emr/templates/resolve']);
   const templateRequest = boundary.post.mock.calls[0][1];
   expect(templateRequest).not.toHaveProperty('unknownFieldIds');

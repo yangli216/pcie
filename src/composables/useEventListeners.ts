@@ -13,6 +13,7 @@
 import { type Ref } from 'vue';
 import type { Window as TauriWindow } from '@tauri-apps/api/window';
 import type { Event as TauriEvent, UnlistenFn } from '@tauri-apps/api/event';
+import { getTestModeConfig } from '@/testBridge/config';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { supportsPersistentWindowSize, type ViewType } from '../constants/windowSizes';
 import { openReportInterpretationWindow } from '../services/reportInterpretation';
@@ -264,6 +265,7 @@ export function useEventListeners(options: EventListenersOptions) {
    * 注册 Deep Link 监听
    */
   async function registerDeepLinkListener(): Promise<void> {
+    if (getTestModeConfig()?.enabled) return;
     try {
       unlistenDeepLink = await onOpenUrl((urls) => {
         console.log('Deep link received:', urls);

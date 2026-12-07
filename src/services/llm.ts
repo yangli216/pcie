@@ -1,3 +1,4 @@
+import { checkRequestSignal, createRequestControl, isRecoverableRequestFailure, RequestFailure } from '@shared/lib/requestControl';
 import { PROMPTS } from '../prompts';
 import { getFeedbackActor } from './feedbackContext';
 import {
@@ -107,22 +108,39 @@ export async function chatStream(
     const requestPayload = buildRegionalChatRequestPayload(customConfig, payloadMessages, trace, traceScene, traceSourceModule, true);
     updateAiTraceRequestPayload(trace.traceId, requestPayload, requestSummary);
     let responseText = '';
+    const control = createRequestControl({ signal: customConfig?.signal, timeoutMs: customConfig?.timeoutMs });
+    const startedAt = performance.now();
+    let lastChunkAt: number | undefined;
+    let firstChunkMs: number | undefined;
+    let chunkCount = 0;
     try {
       await retryWithBackoff(async () => {
         await createRegionalSSE('/v1/ai/chat', requestPayload, (chunk) => {
+          checkRequestSignal(control.signal);
+          if (chunk.length) {
+            lastChunkAt = performance.now();
+            firstChunkMs ??= lastChunkAt - startedAt;
+            chunkCount += 1;
+          }
           responseText += chunk;
           onChunk(chunk);
-        });
-      }, retryConfig || DEFAULT_RETRY_CONFIG, onRetry);
+        }, control.signal, { idleTimeoutMs: customConfig?.streamIdleTimeoutMs });
+      }, retryConfig || DEFAULT_RETRY_CONFIG, onRetry, { signal: control.signal, canRetry: () => !responseText.length });
       finishAiTrace(trace.traceId, {
         success: true,
         responseSummary: summarizeText(responseText, 160) || '流式响应已完成',
         responsePayload: { content: responseText },
       });
     } catch (error) {
-      failAiTrace(trace.traceId, error instanceof Error ? error.message : String(error));
+      failAiTrace(trace.traceId, error instanceof Error ? error.message : String(error), {
+        failureKind: error instanceof RequestFailure ? error.kind : 'unknown',
+        phase: error instanceof RequestFailure ? error.phase : undefined,
+        requestId: error instanceof RequestFailure ? error.requestId : undefined,
+        bodyDelivered: responseText.length > 0, chunkCount, firstChunkMs,
+        lastChunkMs: lastChunkAt === undefined ? undefined : lastChunkAt - startedAt,
+      });
       throw error;
-    }
+    } finally { control.dispose(); }
     return;
   }
 }
@@ -136,27 +154,32 @@ export async function chatStreamWithFallback(
   onRetry?: (attempt: number, error: any) => void,
   customConfig?: LLMConfigOverride
 ): Promise<void> {
+  let delivered = false;
+  const control = createRequestControl({ signal: customConfig?.signal, timeoutMs: customConfig?.timeoutMs });
+  const boundedConfig = { ...customConfig, signal: control.signal };
   try {
-    // 尝试流式请求
-    await chatStream(messages, onChunk, _apiKey, retryConfig, onRetry, customConfig);
+    await chatStream(messages, chunk => { delivered ||= chunk.length > 0; onChunk(chunk); }, _apiKey, retryConfig, onRetry, boundedConfig);
   } catch (error) {
+    if (delivered || !isRecoverableRequestFailure(error)) throw error;
+    checkRequestSignal(control.signal);
     console.warn("流式请求失败，降级到普通请求:", error);
 
     try {
       // 降级到普通请求
-      const response = await chat(messages, _apiKey, retryConfig, onRetry, customConfig);
+      const response = await chat(messages, _apiKey, { ...DEFAULT_RETRY_CONFIG, maxRetries: 0 }, onRetry, boundedConfig);
       // 模拟流式输出（按字符或按词输出）
       const chunkSize = 10; // 每次发送10个字符
       for (let i = 0; i < response.length; i += chunkSize) {
+        checkRequestSignal(control.signal);
         onChunk(response.slice(i, i + chunkSize));
         // 添加小延迟以模拟流式效果
-        await new Promise(resolve => setTimeout(resolve, 20));
+        await control.wait(new Promise<void>(resolve => setTimeout(resolve, 20)));
       }
     } catch (fallbackError) {
       console.error("降级请求也失败:", fallbackError);
       throw fallbackError;
     }
-  }
+  } finally { control.dispose(); }
 }
 
 // 文本与图像的对话（基于 Chat Completions）
@@ -185,12 +208,13 @@ export async function chat(
       requestSummary,
     });
     const requestPayload = buildRegionalChatRequestPayload(customConfig, payloadMessages, trace, traceScene, traceSourceModule, false);
+    const control = createRequestControl({ signal: customConfig?.signal, timeoutMs: customConfig?.timeoutMs ?? customConfig?.nonStreamTimeoutMs });
     updateAiTraceRequestPayload(trace.traceId, requestPayload, requestSummary);
     try {
       const content = await retryWithBackoff(async () => {
-        const resp = await regionalPost<{ content: string }>('/v1/ai/chat', requestPayload, customConfig?.nonStreamTimeoutMs);
+        const resp = await regionalPost<{ content: string }>('/v1/ai/chat', requestPayload, customConfig?.nonStreamTimeoutMs, control.signal);
         return resp.content;
-      }, retryConfig || DEFAULT_RETRY_CONFIG, onRetry);
+      }, retryConfig || DEFAULT_RETRY_CONFIG, onRetry, { signal: control.signal });
       finishAiTrace(trace.traceId, {
         success: true,
         responseSummary: summarizeText(content, 160) || '非流式响应为空',
@@ -200,7 +224,7 @@ export async function chat(
     } catch (error) {
       failAiTrace(trace.traceId, error instanceof Error ? error.message : String(error));
       throw error;
-    }
+    } finally { control.dispose(); }
   }
 }
 

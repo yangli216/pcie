@@ -1,12 +1,28 @@
 import { load } from '@tauri-apps/plugin-store';
 
-type SettingsStore = Awaited<ReturnType<typeof load>>;
+import { join } from '@tauri-apps/api/path';
+import { getTestModeConfig } from '@/testBridge/config';
 
+type SettingsStore = Pick<Awaited<ReturnType<typeof load>>, 'get' | 'set' | 'save' | 'delete'>;
 let settingsStorePromise: Promise<SettingsStore> | null = null;
 
-async function getSettingsStore(): Promise<SettingsStore> {
+async function openSettingsStore(): Promise<SettingsStore> {
+  const config = getTestModeConfig();
+  if (!config?.enabled) return load('.settings.dat');
+  if (config.dataDir) return load(await join(config.dataDir, '.settings.dat'));
+
+  const values = new Map<string, unknown>();
+  return {
+    get: async <T>(key: string) => values.get(key) as T | undefined,
+    set: async (key, value) => { values.set(key, value); },
+    delete: async key => values.delete(key),
+    save: async () => {},
+  };
+}
+
+export function getSettingsStore(): Promise<SettingsStore> {
   if (!settingsStorePromise) {
-    settingsStorePromise = load('.settings.dat').catch((error) => {
+    settingsStorePromise = openSettingsStore().catch((error) => {
       settingsStorePromise = null;
       throw error;
     });

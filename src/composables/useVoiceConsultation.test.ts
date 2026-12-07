@@ -80,6 +80,68 @@ const result = {
 };
 
 describe('useVoiceConsultation result navigation ordering', () => {
+  it('ends a stalled round within the total budget, preserves its partial result and retries only on request', async () => {
+    vi.useFakeTimers();
+    const patient = ref<AppPatient>({ idPi: 'SYN-TIMEOUT' } as AppPatient);
+    const exitWork = vi.fn();
+    let firstSignal!: AbortSignal;
+    const partial = { ...result, chiefComplaint: '咳嗽、感冒2天', generation: { status: 'streaming' as const, readySections: ['record_core' as const] } };
+    mocks.processTranscript.mockImplementationOnce((_text, options) => {
+      firstSignal = options.signal; options.onProgress({ result: partial }); return new Promise(() => {});
+    });
+    const api = useVoiceConsultation({ currentPatient: patient, showToast: vi.fn(), openVoiceConsultation: vi.fn(), workMode: { exitWork } });
+    try {
+      const pending = api.handleVoiceStop(new Blob([]), '咳嗽、感冒2天');
+      await vi.advanceTimersByTimeAsync(0);
+      const firstRound = api.consultationRoundId.value;
+      expect(api.intentResult.value?.chiefComplaint).toBe('咳嗽、感冒2天');
+      await vi.advanceTimersByTimeAsync(180_000); await pending;
+      expect(firstSignal.aborted).toBe(true);
+      expect(api.isProcessingVoice.value).toBe(false);
+      expect(api.intentResult.value?.generation?.status).toBe('error');
+      expect(api.intentResult.value?.chiefComplaint).toBe('咳嗽、感冒2天');
+      expect(exitWork).not.toHaveBeenCalled();
+      mocks.processTranscript.mockResolvedValueOnce(result);
+      await api.retryVoiceGeneration();
+      expect(api.consultationRoundId.value).not.toBe(firstRound);
+      expect(mocks.processTranscript).toHaveBeenLastCalledWith('咳嗽、感冒2天', expect.any(Object));
+      expect(api.intentResult.value?.generation?.status).toBe('complete');
+    } finally { api.resetVoiceSessionState(); vi.useRealTimers(); }
+  });
+
+  it('aborts an old patient request and rejects its late progress without ending the next round', async () => {
+    vi.useFakeTimers();
+    const patient = ref<AppPatient>({ idPi: 'SYN-OLD' } as AppPatient);
+    const api = useVoiceConsultation({ currentPatient: patient, showToast: vi.fn(), openVoiceConsultation: vi.fn(), workMode: { exitWork: vi.fn() } });
+    let oldOptions: any; let newResolve!: (value: typeof result) => void;
+    mocks.processTranscript.mockImplementationOnce((_text, options) => { oldOptions = options; return new Promise(() => {}); });
+    try {
+      const old = api.handleVoiceStop(new Blob([]), '旧轮次'); await vi.advanceTimersByTimeAsync(0);
+      patient.value = { idPi: 'SYN-NEW' } as AppPatient;
+      mocks.processTranscript.mockImplementationOnce(() => new Promise(resolve => { newResolve = resolve; }));
+      const current = api.handleVoiceStop(new Blob([]), '新轮次'); await vi.advanceTimersByTimeAsync(0); await old;
+      oldOptions.onProgress({ result: { ...result, chiefComplaint: '迟到旧内容' } });
+      expect(oldOptions.signal.aborted).toBe(true);
+      expect(api.isProcessingVoice.value).toBe(true);
+      expect(api.intentResult.value?.chiefComplaint).not.toBe('迟到旧内容');
+      newResolve(result); await current;
+      expect(api.intentResult.value?.chiefComplaint).toBe(result.chiefComplaint);
+    } finally { api.resetVoiceSessionState(); vi.useRealTimers(); }
+  });
+
+  it('cancels generation and exits even if native cancellation reporting never returns', async () => {
+    vi.useFakeTimers();
+    const exitWork = vi.fn(); let signal!: AbortSignal;
+    mocks.invoke.mockImplementationOnce(() => new Promise(() => {}));
+    mocks.processTranscript.mockImplementationOnce((_text, options) => { signal = options.signal; return new Promise(() => {}); });
+    const api = useVoiceConsultation({ currentPatient: ref({ idPi: 'SYN-CANCEL' } as never), showToast: vi.fn(), openVoiceConsultation: vi.fn(), workMode: { exitWork } });
+    try {
+      const pending = api.handleVoiceStop(new Blob([]), '咳嗽、感冒2天'); await vi.advanceTimersByTimeAsync(0);
+      await api.cancelVoiceResult(); await pending;
+      expect(signal.aborted).toBe(true); expect(exitWork).toHaveBeenCalledWith('cancelled');
+      expect(api.isProcessingVoice.value).toBe(false); expect(api.intentResult.value).toBeNull();
+    } finally { api.resetVoiceSessionState(); vi.useRealTimers(); }
+  });
   it('opens the result view before enabling processing state', async () => {
     let currentView = 'voice-interaction';
     let api: ReturnType<typeof useVoiceConsultation>;

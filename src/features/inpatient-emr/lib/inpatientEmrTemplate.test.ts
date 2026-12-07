@@ -100,6 +100,32 @@ describe('inpatient EMR HTML boundary', () => {
     expect(buildDefaultFieldValues(parsed.fields, context).病程记录文本).toBe('模板原病程');
   });
 
+  it('formats the writing date and time at the precision of each template field', () => {
+    const context: InpatientEmrContext = {
+      documentContext: { templateId: 'SYN', templateName: '日常病程记录', recordType: '病程记录', recordTime: '2026-12-03 09:08:07', recordDate: '2026-12-03' },
+      registration: null, orders: [], temperatureChart: null,
+    };
+    const { fields } = parseInpatientEmrTemplate(`
+      <span data-id="病程记录操作时间" data-type="datetime">2026-05-09 14:45</span>
+      <span data-id="recordDate" data-type="text">2026-05-09</span>
+      <span data-id="syn-date" data-name="书写日期" data-type="date">2026-05-09</span>
+      <span data-id="syn-clock" title="记录时间" data-type="time">14:45</span>
+      <span data-id="syn-empty-picker" data-name="病程记录操作时间" data-type="date" data-default="病程记录操作时间"></span>
+      <span data-id="syn-op" data-name="手术时间" data-type="datetime">2026-05-09 14:45</span>
+      <span data-id="syn-history" data-name="上次病程记录日期" data-type="date">2026-05-09</span>
+    `);
+    expect(buildDefaultFieldValues(fields, context)).toEqual({
+      病程记录操作时间: '2026-12-03 09:08:07', recordDate: '2026-12-03',
+      'syn-date': '2026-12-03', 'syn-clock': '09:08',
+      'syn-empty-picker': '2026-12-03 09:08:07',
+      'syn-op': '2026-05-09 14:45', 'syn-history': '2026-05-09',
+    });
+    expect(fields[0].templateText?.rendered).toBe('2026-05-09 14:45');
+    context.doctorEdits = { recordDate: '', 'syn-clock': '08:35' };
+    fields.find(field => field.id === 'recordDate')!.aiSuitable = true;
+    expect(buildDefaultFieldValues(fields, context)).toMatchObject({ recordDate: '', 'syn-clock': '09:08' });
+  });
+
   it.each(['请输入诊断依据', '（待补充）', '请填写查体，已测左上肢温度37.6℃', '请补充维生素D。'])('preserves the original rendered field text: %s', (value) => {
     const parsed = parseInpatientEmrTemplate(`<span data-id="病史" data-type="text">${value}</span>`);
     expect(parsed.fields[0].templateText?.rendered).toBe(value);

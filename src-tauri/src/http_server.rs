@@ -248,7 +248,7 @@ fn is_normal_websocket_disconnect(error: &actix_ws::ProtocolError) -> bool {
     }
 }
 
-fn derive_result_state(
+pub(crate) fn derive_result_state(
     result: &ConsultationResult,
     payload: &serde_json::Map<String, serde_json::Value>,
 ) -> &'static str {
@@ -264,7 +264,7 @@ fn derive_result_state(
     "ready"
 }
 
-fn is_terminal_result(result_type: &str, reference_status: Option<&str>, state: &str) -> bool {
+pub(crate) fn is_terminal_result(result_type: &str, reference_status: Option<&str>, state: &str) -> bool {
     if state == "pending" {
         return false;
     }
@@ -348,7 +348,7 @@ fn build_consultation_event(result: &ConsultationResult) -> serde_json::Value {
     })
 }
 
-fn current_event_id(result: &ConsultationResult) -> String {
+pub(crate) fn current_event_id(result: &ConsultationResult) -> String {
     let payload_map = match &result.record {
         serde_json::Value::Object(map) => map,
         _ => return format!("{}:-:-:{}", result.consultation_id, result.timestamp),
@@ -2882,6 +2882,21 @@ fn configure_outpatient_template_routes(config: &mut web::ServiceConfig) {
             .route(web::post().to(start_voice_consultation)));
 }
 
+pub fn resolve_bridge_port(test_mode: bool, raw_port: Option<&str>) -> u16 {
+    if !test_mode { return 8081; }
+    match raw_port.and_then(|raw| raw.trim().parse::<u16>().ok()) {
+        Some(port) if port > 0 => port,
+        _ => {
+            eprintln!("PCIE_BRIDGE_PORT missing or invalid in test mode, using 8081");
+            8081
+        }
+    }
+}
+
+pub(crate) fn bridge_port() -> u16 {
+    resolve_bridge_port(crate::test_mode_enabled(), std::env::var("PCIE_BRIDGE_PORT").ok().as_deref())
+}
+
 pub fn run_server(app_handle: tauri::AppHandle, state: SharedAppState) {
     std::thread::spawn(move || {
         let sys = actix_web::rt::System::new();
@@ -2889,7 +2904,8 @@ pub fn run_server(app_handle: tauri::AppHandle, state: SharedAppState) {
             let app_handle = web::Data::new(app_handle);
             let state = web::Data::new(state);
 
-            println!("Starting HTTP server on 127.0.0.1:8081");
+            let port = bridge_port();
+            println!("Starting HTTP server on 127.0.0.1:{port}");
 
             HttpServer::new(move || {
                 let cors = Cors::permissive();
@@ -2898,6 +2914,7 @@ pub fn run_server(app_handle: tauri::AppHandle, state: SharedAppState) {
                     .wrap(cors)
                     .app_data(app_handle.clone())
                     .app_data(state.clone())
+                    .configure(crate::test_driver::configure_test_driver_routes)
                     .configure(configure_debug_routes)
                     .route("/api/health", web::get().to(health_check))
                     .route("/api/handshake", web::post().to(handshake))
@@ -2933,8 +2950,8 @@ pub fn run_server(app_handle: tauri::AppHandle, state: SharedAppState) {
                     .route("/sdk/med-hermes-sdk.js", web::get().to(serve_sdk_js))
                     .route("/sdk/med-hermes-loader.js", web::get().to(serve_loader_js))
             })
-            .bind(("127.0.0.1", 8081))
-            .expect("Failed to bind port 8081")
+            .bind(("127.0.0.1", port))
+            .unwrap_or_else(|err| panic!("Failed to bind 127.0.0.1:{port}: {err}"))
             .run()
             .await
             .unwrap_or_else(|e| eprintln!("HTTP server error: {}", e));

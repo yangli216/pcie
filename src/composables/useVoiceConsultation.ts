@@ -1,3 +1,4 @@
+import { checkRequestSignal, createRequestControl } from '@shared/lib/requestControl';
 /**
  * 语音问诊业务逻辑 Composable
  *
@@ -15,7 +16,7 @@ import {
   buildVoiceOutpatientEmrDocument, buildVoiceOutpatientEmrDraftAndDocument, hashVoiceOutpatientRecognitionTemplate, matchesVoiceOutpatientRecognitionTemplate,
   prepareVoiceOutpatientRecognitionTemplate, type VoiceOutpatientRecognitionTemplate,
 } from '@features/outpatient-emr/lib/voiceOutpatientEmrRecognition';
-import { nextTick, ref, type Ref } from 'vue';
+import { getCurrentScope, nextTick, onScopeDispose, ref, watch, type Ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { trackClick, trackError, trackRecommendationAction } from '@services/operationTracker';
 import type { AppPatient } from '@/types/appState';
@@ -146,6 +147,8 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
   const intentSource = ref<'llm' | 'cache' | null>(null);
   const isProcessingVoice = ref(false);
   let processingToken = 0;
+  let activeRequest: ReturnType<typeof createRequestControl> | undefined;
+  let retryInput: { audio: Blob; text: string; scope: string; visit: string; template: unknown } | undefined;
   let invalidateGeneratedClinicalResultSession: () => void = () => undefined;
 
   /**
@@ -302,6 +305,9 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
   function resetVoiceSessionState(): void {
     invalidateGeneratedClinicalResultSession();
     processingToken += 1;
+    activeRequest?.abort();
+    activeRequest = undefined;
+    retryInput = undefined;
     isProcessingVoice.value = false;
     intentResult.value = null;
     intentSource.value = null;
@@ -373,21 +379,32 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
       return;
     }
 
+    activeRequest?.abort();
+    const control = createRequestControl();
+    activeRequest = control;
     const currentToken = processingToken + 1;
     processingToken = currentToken;
     const ownerScope = getVoiceConsultationCacheScope(currentPatient.value);
     const consultationId = currentConsultationId();
     const templateContext = options.voiceOutpatientEmrContext?.value;
-    const isCurrent = () => templateContext === options.voiceOutpatientEmrContext?.value && currentToken === processingToken && consultationId === currentConsultationId()
+    const isOwnerCurrent = () => templateContext === options.voiceOutpatientEmrContext?.value && currentToken === processingToken && consultationId === currentConsultationId()
       && ownerScope === getVoiceConsultationCacheScope(currentPatient.value);
+    const isCurrent = () => isOwnerCurrent() && !control.signal.aborted;
+    const failGeneration = (message: string) => {
+      isProcessingVoice.value = false;
+      if (intentResult.value) intentResult.value = { ...intentResult.value,
+        generation: { ...intentResult.value.generation, status: 'error', readySections: intentResult.value.generation?.readySections ?? [], message } };
+      showToast(message, 'error');
+    };
     let timing: ReturnType<typeof voiceTimingTracker.start> | undefined;
     try {
       const normalizedText = transcribedText.trim();
-      if (await options.routeVoiceTranscript?.(normalizedText)) {
+      if (await control.wait(Promise.resolve(options.routeVoiceTranscript?.(normalizedText)))) {
         return;
       }
       if (!isCurrent()) return;
 
+      retryInput = { audio: audioBlob, text: transcribedText, scope: ownerScope, visit: consultationId, template: templateContext };
       consultationRoundId.value = crypto.randomUUID();
       const roundId = consultationRoundId.value;
       timing = voiceTimingTracker.start(roundId);
@@ -416,7 +433,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
       }
 
       // 先进入共享结果页并展示分区骨架，后续 M1 流式事件逐块填充，避免医生停留在整页 loading。
-      await openStreamingClinicalResult();
+      await control.wait(openStreamingClinicalResult());
       // 必须等 voice-interaction 组件完成卸载后再切 processing。
       // 否则 VoiceCapsule 的 processing watcher 会补发一次胶囊 resize transition，
       // 与结果页导航竞争并把视图切回录音完成页。
@@ -432,10 +449,11 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
       let voiceTemplateError: string | undefined;
       if (templateContext) {
         try {
-          outpatientTemplate = await prepareVoiceOutpatientRecognitionTemplate(
+          outpatientTemplate = await control.wait(prepareVoiceOutpatientRecognitionTemplate(
             templateContext, [patient?.naPi, patient?.patientName, patient?.idPi, patient?.patientId, consultationId], isCurrent,
-          );
+          ));
         } catch (error) {
+          checkRequestSignal(control.signal);
           console.warn('[VoiceConsultation] Outpatient template preparation failed:', error);
           voiceTemplateError = '本次门诊模板准备失败，已保留语音病历。';
         }
@@ -461,7 +479,8 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
         ageText: getPatientContextAgeText(patient),
         ageYears: patient?.ageYears ?? patient?.demographics?.ageYears,
       });
-      const result = await intentRecognition.processTranscript(transcribedText, {
+      const result = await control.wait(intentRecognition.processTranscript(transcribedText, {
+        signal: control.signal,
         ...(outpatientTemplate ? { outpatientTemplate } : {}),
         ...(voiceTemplateError ? { skipTranscriptTestCache: true } : {}),
         consultationId,
@@ -490,7 +509,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
           intentSource.value = 'llm';
           intentResult.value = cloneClinicalResultInput(partialResult);
         },
-      });
+      }));
 
       if (!isCurrent()) {
         return;
@@ -500,13 +519,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
         timing.finish('failed');
         isProcessingVoice.value = false;
         const errMsg = intentRecognition.processingError.value || '意图识别失败';
-        showToast(errMsg, 'error');
-        await writeCancelledResult(errMsg);
-        setTimeout(() => {
-          if (isCurrent()) {
-            exitWork('error');
-          }
-        }, 2000);
+        failGeneration(errMsg);
         return;
       }
 
@@ -523,7 +536,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
 
       console.log('[VoiceConsultation] Intent recognition completed successfully');
     } catch (err: unknown) {
-      if (!isCurrent()) {
+      if (!isOwnerCurrent()) {
         return;
       }
 
@@ -532,17 +545,25 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
       console.error('[VoiceConsultation] Processing failed:', err);
       trackError('voice_processing_failed', err, withConsultationId());
       const errMessage = formatUserFacingError(err, { fallback: '语音处理失败，请稍后重试。' });
-      showToast(`处理失败: ${errMessage}`, 'error');
-      await writeCancelledResult(`处理失败: ${errMessage}`);
-      setTimeout(() => {
-        if (isCurrent()) {
-          exitWork('error');
-        }
-      }, 2000);
+      failGeneration(errMessage);
     } finally {
-      if (currentToken === processingToken && !isCurrent()) resetVoiceSessionState();
+      control.dispose();
+      if (activeRequest === control) activeRequest = undefined;
+      if (isOwnerCurrent()) isProcessingVoice.value = false;
     }
   }
+
+  async function retryVoiceGeneration(): Promise<void> {
+    const input = retryInput;
+    if (isProcessingVoice.value || intentResult.value?.generation?.status !== 'error' || !input) return;
+    if (input.scope !== getVoiceConsultationCacheScope(currentPatient.value) || input.visit !== currentConsultationId()
+      || input.template !== options.voiceOutpatientEmrContext?.value) return;
+    await handleVoiceStop(input.audio, input.text);
+  }
+
+  const stopOwnerWatch = watch(() => [getVoiceConsultationCacheScope(currentPatient.value), currentConsultationId(), options.voiceOutpatientEmrContext?.value],
+    () => { if (activeRequest) resetVoiceSessionState(); }, { flush: 'sync' });
+  if (getCurrentScope()) onScopeDispose(() => { stopOwnerWatch(); resetVoiceSessionState(); });
 
   /**
    * 处理语音错误
@@ -567,7 +588,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     trackClick('voice_recording_abandon', withConsultationId());
     resetVoiceSessionState();
     clearCache(resolveVoiceConsultationId(currentPatient.value));
-    await writeCancelledResult('用户主动放弃语音问诊采集');
+    void writeCancelledResult('用户主动放弃语音问诊采集');
   }
 
   // ========== 结果处理 ==========
@@ -580,7 +601,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     trackRecommendationAction('record', 'voice-record', 'rejected');
     resetVoiceSessionState();
     clearCache(resolveVoiceConsultationId(currentPatient.value));
-    await writeCancelledResult('用户取消语音问诊结果');
+    void writeCancelledResult('用户取消语音问诊结果');
     await exitWork('cancelled');
   }
 
@@ -607,5 +628,6 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     handleVoiceError,
     abandonVoiceCapture,
     cancelVoiceResult,
+    retryVoiceGeneration,
   };
 }

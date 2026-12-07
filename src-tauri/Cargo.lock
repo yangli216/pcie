@@ -3306,6 +3306,8 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",

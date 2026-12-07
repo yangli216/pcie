@@ -1,6 +1,8 @@
 import { ref } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ANIMATION } from '@/constants/animation';
 import type { ViewType, WindowSize } from '@/constants/windowSizes';
+import * as testMode from '@/testBridge/config';
 import type { useWindowManagement } from './useWindowManagement';
 import { useWindowTransitionCoordinator } from './useWindowTransitionCoordinator';
 
@@ -29,7 +31,34 @@ describe('useWindowTransitionCoordinator', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([false, true])('uses the configured content fade only outside test mode (enabled=%s)', async enabled => {
+    vi.useFakeTimers();
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) });
+    vi.spyOn(testMode, 'getTestModeConfig').mockReturnValue(enabled ? {
+      enabled: true, bridgePort: 49152, dataDir: null, regionalBaseUrl: null, regionalOrgCode: null,
+      mockAudioCapture: true, driverBridgeEnabled: false,
+    } : null);
+    const coordinator = useWindowTransitionCoordinator({
+      currentView: ref<ViewType>('voice-interaction'), isWorking: ref(true), transitioning: ref(false),
+      windowMgmt: createWindowManagementMock(),
+    });
+    const timer = vi.spyOn(globalThis, 'setTimeout');
+    const hidden = coordinator.hideContent();
+    expect(coordinator.contentVisible.value).toBe(false);
+    if (enabled) {
+      expect(timer).not.toHaveBeenCalled();
+    } else {
+      expect(timer).toHaveBeenCalledWith(expect.any(Function), ANIMATION.CONTENT_FADE_MS);
+      await vi.advanceTimersByTimeAsync(ANIMATION.CONTENT_FADE_MS);
+    }
+    await hidden;
+    await coordinator.showContent();
+    expect(coordinator.contentVisible.value).toBe(true);
   });
 
   it('commits the new view only after the target geometry is applied', async () => {

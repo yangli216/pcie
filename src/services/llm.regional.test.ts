@@ -21,7 +21,8 @@ vi.mock('./aiTrace', () => ({
   updateAiTraceRequestPayload: vi.fn(),
 }));
 
-import { chat, chatStream, transcribeAudio } from './llm';
+import { chat, chatStream, chatStreamWithFallback, transcribeAudio } from './llm';
+import { RequestFailure } from '@shared/lib/requestControl';
 import { setFeedbackActor, clearFeedbackActor } from './feedbackContext';
 
 describe('server-managed LLM routing', () => {
@@ -31,17 +32,58 @@ describe('server-managed LLM routing', () => {
     mocks.createRegionalSSE.mockReset();
   });
 
+  it('never replays or falls back after a delivered fragment, including whitespace', async () => {
+    mocks.createRegionalSSE.mockImplementation(async (_path, _body, onChunk) => {
+      onChunk(' '); throw new RequestFailure('transport', 'synthetic disconnect');
+    });
+    await expect(chatStreamWithFallback([{ role: 'user', content: 'synthetic' }], vi.fn())).rejects.toThrow('synthetic disconnect');
+    expect(mocks.createRegionalSSE).toHaveBeenCalledOnce(); expect(mocks.regionalPost).not.toHaveBeenCalled();
+  });
+
+  it('shares the remaining deadline with a single zero-output fallback', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.createRegionalSSE.mockImplementation(async () => {
+        await new Promise(resolve => setTimeout(resolve, 70));
+        throw new RequestFailure('transport', 'synthetic disconnect');
+      });
+      mocks.regionalPost.mockReturnValue(new Promise(() => {}));
+      const pending = expect(chatStreamWithFallback([{ role: 'user', content: 'synthetic' }], vi.fn(), undefined,
+        { maxRetries: 0, initialDelay: 0, maxDelay: 0, backoffMultiplier: 1 }, undefined, { timeoutMs: 100 })).rejects.toMatchObject({ kind: 'timeout' });
+      await vi.advanceTimersByTimeAsync(70);
+      expect(mocks.regionalPost).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(30); await pending;
+      expect(mocks.regionalPost.mock.calls[0][3].aborted).toBe(true);
+      expect(mocks.createRegionalSSE).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('cancels retry backoff without starting another request', async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      mocks.createRegionalSSE.mockRejectedValue(new RequestFailure('transport', 'synthetic disconnect'));
+      const pending = expect(chatStream([{ role: 'user', content: 'synthetic' }], vi.fn(), undefined,
+        { maxRetries: 3, initialDelay: 1000, maxDelay: 1000, backoffMultiplier: 1 }, undefined,
+        { signal: controller.signal })).rejects.toMatchObject({ kind: 'cancelled' });
+      await vi.advanceTimersByTimeAsync(1); controller.abort(); await pending;
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mocks.createRegionalSSE).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('routes non-stream chat through the signed server endpoint', async () => {
     mocks.regionalPost.mockResolvedValue({ content: 'ok' });
     await expect(chat([{ role: 'user', content: 'hello' }])).resolves.toBe('ok');
-    expect(mocks.regionalPost).toHaveBeenCalledWith('/v1/ai/chat', expect.objectContaining({ stream: false }), undefined);
+    expect(mocks.regionalPost).toHaveBeenCalledWith('/v1/ai/chat', expect.objectContaining({ stream: false }), undefined, expect.any(AbortSignal));
   });
 
   it('routes streaming chat through the signed SSE endpoint', async () => {
     mocks.createRegionalSSE.mockImplementation(async (_path, _body, onChunk) => onChunk('chunk'));
     const chunks: string[] = [];
     await chatStream([{ role: 'user', content: 'hello' }], chunk => chunks.push(chunk));
-    expect(mocks.createRegionalSSE).toHaveBeenCalledWith('/v1/ai/chat', expect.objectContaining({ stream: true }), expect.any(Function));
+    expect(mocks.createRegionalSSE).toHaveBeenCalledWith('/v1/ai/chat', expect.objectContaining({ stream: true }), expect.any(Function), expect.any(AbortSignal), { idleTimeoutMs: undefined });
     expect(chunks).toEqual(['chunk']);
   });
 
@@ -77,7 +119,7 @@ describe('server-managed LLM routing', () => {
         operationAction: 'assess_medication_with_current_information',
         operationTitle: '医生主动基于现有信息评估用药',
       }),
-      undefined,
+      undefined, expect.any(AbortSignal),
     );
   });
 
@@ -95,7 +137,7 @@ describe('server-managed LLM routing', () => {
     expect(mocks.createRegionalSSE).toHaveBeenCalledWith(
       '/v1/ai/chat',
       expect.objectContaining({ enableSearch: true, stream: true }),
-      expect.any(Function),
+      expect.any(Function), expect.any(AbortSignal), { idleTimeoutMs: undefined },
     );
   });
 
@@ -113,7 +155,7 @@ describe('server-managed LLM routing', () => {
     expect(mocks.createRegionalSSE).toHaveBeenCalledWith(
       '/v1/ai/chat',
       expect.objectContaining({ enableSearch: false, stream: true }),
-      expect.any(Function),
+      expect.any(Function), expect.any(AbortSignal), { idleTimeoutMs: undefined },
     );
   });
 
@@ -130,7 +172,7 @@ describe('server-managed LLM routing', () => {
     expect(mocks.createRegionalSSE).toHaveBeenCalledWith(
       '/v1/ai/chat',
       expect.objectContaining({ enableSearch: false, stream: true }),
-      expect.any(Function),
+      expect.any(Function), expect.any(AbortSignal), { idleTimeoutMs: undefined },
     );
   });
 

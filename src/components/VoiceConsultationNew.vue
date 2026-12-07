@@ -236,6 +236,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   close: [];
   cancel: [];
+  'retry-generation': [];
   'secondary-footer-action': [];
 }>();
 
@@ -698,7 +699,7 @@ const voiceTemplateRecordContext = computed(() => {
   if (resultRegenerating.value && supplementTemplateSnapshot.value) {
     return supplementTemplateSnapshot.value.isCurrent() ? supplementTemplateSnapshot.value.recordContext : null;
   }
-  if (!voiceTemplateContext.value || isResultUnavailable.value) return null;
+  if (!voiceTemplateContext.value || isResultGenerating.value) return null;
   const record = getCurrentRegenerationRecord();
   const selection = {
     diagnoses: selectedDiagnoses.value.map((item) => ({
@@ -760,7 +761,9 @@ const voiceTemplateDraft = useVoiceOutpatientEmrRecord({
   awaitInitialDraft: computed(() => resultChannel.value === 'voice' && props.intentSource === 'llm'
     && !props.intentResult?.voiceTemplateDraft),
   awaitingFeedback: waitingWritebackFeedback,
-  enabled: computed(() => resultRegenerating.value || !isResultUnavailable.value),
+  // An error freezes the preview through the page's edit/writeback gates; it must
+  // not disable the draft owner, whose disable transition clears doctor edits.
+  enabled: computed(() => resultRegenerating.value || !isResultGenerating.value),
 });
 
 const canRefreshDiagnosis = computed(() => Boolean(
@@ -1054,10 +1057,16 @@ const canSubmit = computed(() => (
 ));
 
 async function handleCancelConfirmed(): Promise<void> {
+  if (isWritebackBusy.value) return;
   voiceTemplateDraft.reset();
   clearVoiceFeedbackDraft();
-  await submitVoiceAbandonedUserLog();
+  void submitVoiceAbandonedUserLog();
   emit('cancel');
+}
+
+function retryGeneration(): void {
+  if (!isResultGenerationFailed.value || isWritebackBusy.value || props.processing) return;
+  emit('retry-generation');
 }
 const cancelController = useClinicalResultCancelController({
   isSubmitting: () => submitting.value,
@@ -3570,6 +3579,15 @@ watch(
       return;
     }
     lastAppliedIntentKey.value = intentKey;
+    if (result.generation?.status === 'error') {
+      // Preserve the applied preview and doctor edits; an interrupted stream is not a completed result.
+      intentResultApplicationSequence += 1;
+      invalidateDiagnosisRequests();
+      invalidateTreatmentRequests();
+      resetFinalResultApplication();
+      suppressDiagnosisTreatmentRefetch.value = false;
+      return;
+    }
     const endApplication = resultChannel.value === 'voice'
       ? voiceTimingTracker.get(props.consultationRoundId)?.span('intent_page_application')
       : (resultChannel.value === 'chronic-refill'
@@ -3802,6 +3820,10 @@ useChronicRefillTimingPresentation(() => ({
       <div v-if="resultRegenerating" class="writeback-status-banner writeback-status-banner-info">
         正在结合补充信息重新生成问诊结果，请稍候……
       </div>
+      <div v-if="isResultGenerationFailed && resultChannel === 'voice'" class="writeback-status-banner writeback-status-banner-info" role="alert">
+        {{ intentResult?.generation?.message || '生成未完成，已保留当前内容。' }}
+        <button type="button" :disabled="isWritebackBusy || processing" @click="retryGeneration">使用确认原文重试</button>
+      </div>
       <div v-if="writebackBannerText" :class="['writeback-status-banner', `writeback-status-banner-${writebackBannerTone}`]">
         {{ writebackBannerText }}
       </div>
@@ -3847,7 +3869,7 @@ useChronicRefillTimingPresentation(() => ({
               {{ voiceTemplateDraft.dictionaryValidationMessage.value }}
             </p>
             <button
-              v-if="(initialTemplateError || (voiceTemplateDraft.canRetry.value && voiceTemplateDraft.analysisStatus.value === 'error')) && !isWritebackBusy"
+              v-if="(initialTemplateError || (voiceTemplateDraft.canRetry.value && voiceTemplateDraft.analysisStatus.value === 'error')) && !isWritebackBusy && !isResultGenerationFailed"
               type="button" class="refresh-recommendation-btn" @click="voiceTemplateDraft.retry"
             >重试模板回写字段</button>
           </div>
@@ -4217,7 +4239,7 @@ useChronicRefillTimingPresentation(() => ({
       >
         一键回写
       </button>
-      <button class="footer-cancel-btn" type="button" :disabled="isWritebackBusy || isResultGenerating || diagnosisLoading" @click="handleCancelClick">放弃</button>
+      <button class="footer-cancel-btn" type="button" :disabled="isWritebackBusy" @click="handleCancelClick">放弃</button>
     </div>
 
     <ClinicalResultSupplementDialog

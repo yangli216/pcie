@@ -1,3 +1,4 @@
+import { checkRequestSignal, isRecoverableRequestFailure, waitForRequest, RequestFailure } from '@shared/lib/requestControl';
 import { buildVoiceOutpatientEmrDraftAndDocument, type VoiceOutpatientRecognitionTemplate } from '@features/outpatient-emr/lib/voiceOutpatientEmrRecognition';
 import {
   normalizeRecommendationPlan,
@@ -622,6 +623,7 @@ async function repairVoiceExtractionPayload(
   rawOutput: string,
   issues: string[],
   consultationId?: string,
+  signal?: AbortSignal,
 ): Promise<{ payload: VoiceExtractionResult; warnings: string[] }> {
   const repairPrompt = withOverride(
     'voiceIntentRepair',
@@ -637,8 +639,8 @@ async function repairVoiceExtractionPayload(
         issues,
       }),
     },
-  ], undefined, undefined, undefined, {
-    temperature: 0,
+  ], undefined, { maxRetries: 0, initialDelay: 0, maxDelay: 0, backoffMultiplier: 1 }, undefined, {
+    signal, temperature: 0,
     traceContext: {
       scene: 'voice-intent-repair',
       sourceModule: 'voice_intent',
@@ -669,6 +671,7 @@ async function parseOrRepairVoiceExtraction(
   transcribedText: string,
   rawOutput: string,
   consultationId?: string,
+  signal?: AbortSignal,
 ): Promise<{ payload: VoiceExtractionResult; repairUsed: boolean; warnings: string[] }> {
   const firstPass = parseVoiceExtractionPayload(rawOutput);
   if (firstPass.payload && firstPass.issues.length === 0) {
@@ -688,7 +691,7 @@ async function parseOrRepairVoiceExtraction(
     transcribedText,
     rawOutput,
     firstPass.issues,
-    consultationId,
+    consultationId, signal,
   );
 
   return { payload: repaired.payload, repairUsed: true, warnings: repaired.warnings };
@@ -699,6 +702,7 @@ export function useVoiceIntentRecognition() {
   const processingError = ref<string | null>(null);
   const result = ref<VoiceIntentResult | null>(null);
   const rawTranscripts = ref<string[]>([]);
+  let processingSequence = 0;
 
   function addTranscript(text: string) {
     if (text.trim()) {
@@ -707,6 +711,8 @@ export function useVoiceIntentRecognition() {
   }
 
   function clearTranscripts() {
+    processingSequence += 1;
+    isProcessing.value = false;
     rawTranscripts.value = [];
     result.value = null;
     processingError.value = null;
@@ -857,6 +863,7 @@ export function useVoiceIntentRecognition() {
   async function processTranscript(
     transcribedText?: string,
     options?: {
+      signal?: AbortSignal;
       timing?: VoiceTimingSession;
       outpatientTemplate?: VoiceOutpatientRecognitionTemplate;
       skipTranscriptTestCache?: boolean;
@@ -877,6 +884,8 @@ export function useVoiceIntentRecognition() {
       onProgress?: (progress: VoiceIntentProgress) => void;
     },
   ): Promise<VoiceIntentResult | null> {
+    const sequence = ++processingSequence;
+    const isCurrent = () => sequence === processingSequence && !options?.signal?.aborted;
     const text = transcribedText || getFullTranscript();
     if (!text.trim()) {
       processingError.value = '未检测到有效语音内容';
@@ -891,7 +900,8 @@ export function useVoiceIntentRecognition() {
       console.log('[VoiceIntent] Test mode: returning cached result for current transcript');
       isProcessing.value = true;
       // 模拟短暂延迟，让 UI 能展示 loading 效果
-      await new Promise(r => setTimeout(r, 600));
+      await waitForRequest(new Promise(r => setTimeout(r, 600)), options?.signal);
+      if (!isCurrent()) return null;
       result.value = cachedTestModeResult;
       if (cachedTestModeDebugSnapshot) {
         publishVoiceIntentDebug({
@@ -910,7 +920,8 @@ export function useVoiceIntentRecognition() {
     try {
       const timing = options?.timing;
       const endDiagnosisCatalogWait = timing?.span('diagnosis_catalog_ready');
-      await medicalDataService.ensureDiagnosisCatalogReady();
+      checkRequestSignal(options?.signal);
+      await waitForRequest(medicalDataService.ensureDiagnosisCatalogReady(), options?.signal);
       endDiagnosisCatalogWait?.(medicalDataService.getAllDiagnoses().length);
 
       // Step 1: LLM 意图识别 + 结构化提取
@@ -1000,6 +1011,7 @@ export function useVoiceIntentRecognition() {
 
       const logRouting = await createVoiceRoutingDiagnostics(messages);
       const traceConfig = {
+        signal: options?.signal,
         temperature: 0,
         traceContext: {
           scene: 'voice-intent-recognition',
@@ -1034,6 +1046,8 @@ export function useVoiceIntentRecognition() {
         return assessment;
       };
       let streamParser = createVoiceIntentStreamParser((event) => {
+        checkRequestSignal(options?.signal);
+        if (!isCurrent()) return;
         timing?.mark(`section_${event.event}`, JSON.stringify(event.data)?.length || 0);
         const endSection = timing?.span(`section_processing_${event.event}`);
         if (event.event === 'template_chapter' && !outpatientTemplate) { endSection?.(); return; }
@@ -1099,30 +1113,34 @@ export function useVoiceIntentRecognition() {
       } catch (streamError) {
         timing?.mark('llm_stream_failed');
         streamParser.flush();
-        // A partial model response can be previewed but cannot complete or be replayed.
-        if (rawOutput.length) throw streamError;
-        console.warn('[VoiceIntent] Streaming extraction failed before usable sections, falling back once', streamError);
-        timing?.mark('fallback_started');
-        rawOutput = await chat(
-          messages,
-          undefined,
-          { maxRetries: 0, initialDelay: 0, maxDelay: 0, backoffMultiplier: 1 },
-          undefined,
-          traceConfig,
-        );
-        timing?.mark('fallback_completed');
-        earlierChapterTexts = streamAccumulator.payload.recordDraft?.templateChapterTexts;
-        earlierChapterFields = streamAccumulator.payload.recordDraft?.templateChapterFieldValues;
-        streamAccumulator = createVoiceIntentStreamAccumulator();
-        streamParser = createVoiceIntentStreamParser((event) => {
-          applyVoiceIntentStreamEvent(streamAccumulator, event);
-        });
-        streamParser.push(rawOutput);
+        // A delivered fragment (including a template chapter) belongs to this attempt.
+        // Never append a second model response after timeout, cancellation or partial output.
+        checkRequestSignal(options?.signal);
+        if (rawOutput.length || !isRecoverableRequestFailure(streamError)) throw streamError;
+        {
+          console.warn('[VoiceIntent] Streaming extraction failed before usable sections, falling back once', streamError);
+          timing?.mark('fallback_started');
+          rawOutput = await chat(
+            messages,
+            undefined,
+            { maxRetries: 0, initialDelay: 0, maxDelay: 0, backoffMultiplier: 1 },
+            undefined,
+            traceConfig,
+          );
+          timing?.mark('fallback_completed');
+          earlierChapterTexts = streamAccumulator.payload.recordDraft?.templateChapterTexts;
+          earlierChapterFields = streamAccumulator.payload.recordDraft?.templateChapterFieldValues;
+          streamAccumulator = createVoiceIntentStreamAccumulator();
+          streamParser = createVoiceIntentStreamParser((event) => {
+            applyVoiceIntentStreamEvent(streamAccumulator, event);
+          });
+          streamParser.push(rawOutput);
+        }
       }
       streamParser.flush();
       timing?.mark('llm_output_chars', rawOutput.length);
       if (streamAccumulator.eventCount > 0 && streamParser.issues.some(issue => issue.kind === 'malformed-event')) {
-        throw new Error('模型返回的部分病历分区格式不完整，已保留可解析内容，请重试。');
+        throw new RequestFailure('protocol', '模型返回的部分病历分区格式不完整，已保留可解析内容，请重试。', 'voice-event');
       }
       timing?.mark('llm_stream_chunks', streamChunkCount);
       timing?.mark('llm_chunk_gap_max_ms', Math.round(maxChunkGapMs));
@@ -1141,7 +1159,7 @@ export function useVoiceIntentRecognition() {
         parsed = streamAccumulator.payload;
       } else {
         const endRepair = timing?.span('parse_or_repair');
-        const repaired = await parseOrRepairVoiceExtraction(normalizedText, rawOutput, options?.consultationId);
+        const repaired = await waitForRequest(parseOrRepairVoiceExtraction(normalizedText, rawOutput, options?.consultationId, options?.signal), options?.signal);
         endRepair?.();
         parsed = repaired.payload;
         repairUsed = repaired.repairUsed;
@@ -1150,6 +1168,8 @@ export function useVoiceIntentRecognition() {
       if (protocolWarnings.length > 0) {
         console.warn('[VoiceIntent] Isolated malformed optional sections', { warnings: protocolWarnings });
       }
+      checkRequestSignal(options?.signal);
+      if (!isCurrent()) return null;
       const normalizedExtraction = normalizeWithKnownHistories(parsed);
 
       if (normalizedExtraction.error) {
@@ -1172,6 +1192,8 @@ export function useVoiceIntentRecognition() {
         },
       );
       endExplicit?.(resolvedTreatments.length);
+      checkRequestSignal(options?.signal);
+      if (!isCurrent()) return null;
       const endFinalBuild = timing?.span('build_intent_complete');
       const templateResult = outpatientTemplate && buildVoiceOutpatientEmrDraftAndDocument(outpatientTemplate,
         parsed.recordDraft?.templateFieldValues,
@@ -1221,8 +1243,12 @@ export function useVoiceIntentRecognition() {
         console.log('[VoiceIntent] Test mode: cached LLM result for current transcript');
       }
 
+      checkRequestSignal(options?.signal);
+      if (!isCurrent()) return null;
       return intentResult;
     } catch (err: unknown) {
+      if (sequence !== processingSequence) return null;
+      checkRequestSignal(options?.signal);
       trackError('voice_intent_recognition_failed', err);
       const errMessage = err instanceof Error ? err.message : String(err);
       processingError.value = `意图识别失败: ${errMessage}`;
@@ -1233,7 +1259,7 @@ export function useVoiceIntentRecognition() {
       });
       return null;
     } finally {
-      isProcessing.value = false;
+      if (sequence === processingSequence) isProcessing.value = false;
     }
   }
 

@@ -1,5 +1,6 @@
 import { consistencyPrompt, normalizeReportConsistency, REPORT_CONSISTENCY_INSTRUCTION } from '@features/report-interpretation/lib/reportConsistency';
 import { loadExternalReportConsistency } from '@features/report-interpretation/api/reportConsistencyHistory';
+import { getTestModeConfig } from '@/testBridge/config';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { listen } from '@tauri-apps/api/event';
 import { PROMPTS } from '../prompts';
@@ -1146,6 +1147,7 @@ async function ensureReportInterpretationWindow(): Promise<{ window: WebviewWind
   const readyWaiter = await createReportInterpretationWindowReadyWaiter(REPORT_INTERPRETATION_WINDOW_LABEL);
   const createdWindow = new WebviewWindow(REPORT_INTERPRETATION_WINDOW_LABEL, {
     url: REPORT_INTERPRETATION_WINDOW_URL,
+    ...(getTestModeConfig()?.enabled ? { incognito: true } : {}),
     title: '报告解读',
     decorations: false,
     width: 1040,

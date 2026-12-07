@@ -1,0 +1,684 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "stream-normal-control-text",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":null}],\"usage\":null,\"extension\":{\"ignored\":true}}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"  合成甲\\n\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"保留 ``` 和重复重复。  \"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          409
+        ]
+      },
+      "expected": {
+        "text": "  合成甲\n保留 ``` 和重复重复。  ",
+        "outcome": "success",
+        "bodyDelivered": true,
+        "terminal": "done",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "stream-chunked-utf8-crlf-multiline",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": ": synthetic ping\r\nid: fixture-event\r\ndata: {\"choices\":[\r\ndata: {\"delta\":{\"content\":\"中文跨块\\n保留尾空格  \"}}]}\r\n\r\ndata: [DONE]\r\n\r\n",
+        "chunkByteLengths": [
+          1,
+          16,
+          68,
+          1,
+          2,
+          47,
+          4,
+          1
+        ]
+      },
+      "expected": {
+        "text": "中文跨块\n保留尾空格  ",
+        "outcome": "success",
+        "bodyDelivered": true,
+        "terminal": "done",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "stream-empty-string",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          60
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "success",
+        "bodyDelivered": false,
+        "terminal": "done",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "stream-whitespace-only",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"content\":\" \\t\\n \"}}]}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          66
+        ]
+      },
+      "expected": {
+        "text": " \t\n ",
+        "outcome": "success",
+        "bodyDelivered": true,
+        "terminal": "done",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "stream-error-before-body",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"error\":{\"message\":\"合成上游失败\"}}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          64
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "upstream"
+      }
+    },
+    {
+      "id": "stream-error-after-body",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"content\":\"已交付片段。\"}}]}\n\ndata: {\"error\":{\"message\":\"合成上游失败\"}}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          128
+        ]
+      },
+      "expected": {
+        "text": "已交付片段。",
+        "outcome": "failure",
+        "bodyDelivered": true,
+        "terminal": "error",
+        "failureKind": "upstream"
+      }
+    },
+    {
+      "id": "stream-invalid-json",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          33
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-choices",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":{}}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          36
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-delta",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":[]}]}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          48
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-content",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"content\":17}}]}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          60
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-role",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"role\":false}}]}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          60
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-usage",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[],\"usage\":false}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          50
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-finish",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{},\"finish_reason\":17}]}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          67
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-error-message",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"error\":{\"message\":{\"detail\":\"合成错误\"}}}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          69
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-invalid-root",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: []\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          24
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-eof-before-body",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "chunkByteLengths": [
+          52
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "incomplete",
+        "failureKind": "incomplete"
+      }
+    },
+    {
+      "id": "stream-eof-after-body",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"content\":\"未完成片段。\"}}]}\n\n",
+        "chunkByteLengths": [
+          64
+        ]
+      },
+      "expected": {
+        "text": "未完成片段。",
+        "outcome": "failure",
+        "bodyDelivered": true,
+        "terminal": "incomplete",
+        "failureKind": "incomplete"
+      }
+    },
+    {
+      "id": "stream-control-only-done",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "text/event-stream",
+        "body": "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n",
+        "chunkByteLengths": [
+          160
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "stream-http-error",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 403,
+        "contentType": "application/json",
+        "body": "{\"error\":{\"message\":\"合成拒绝访问\"}}",
+        "chunkByteLengths": [
+          42
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "http"
+      }
+    },
+    {
+      "id": "stream-unexpected-content-type",
+      "kind": "stream",
+      "input": {
+        "protocol": "chat-sse",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"0\",\"message\":\"success\",\"data\":{\"content\":\"不应交付此非流式正文\"},\"requestId\":\"fixture-sse-wrong-type\",\"timestamp\":0}",
+        "chunkByteLengths": [
+          135
+        ]
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "provider-json-text",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"  非流式合成\\n```原文```  \"}}],\"extension\":{\"ignored\":true}}"
+      },
+      "expected": {
+        "text": "  非流式合成\n```原文```  ",
+        "outcome": "success",
+        "bodyDelivered": true,
+        "terminal": "response",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "provider-json-empty-string",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\"}}]}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "success",
+        "bodyDelivered": false,
+        "terminal": "response",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "provider-json-error",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"error\":{\"message\":\"合成上游失败\"},\"choices\":[{\"message\":{\"content\":\"错误帧正文不可交付\"}}]}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "upstream"
+      }
+    },
+    {
+      "id": "provider-json-missing-content",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"choices\":[{\"message\":{\"role\":\"assistant\"}}]}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "provider-json-null-content",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null}}]}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "provider-json-invalid-content",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":17}}]}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "provider-json-invalid-json",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"choices\":"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "provider-json-http-error",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "provider-chat-json",
+        "httpStatus": 503,
+        "contentType": "application/json",
+        "body": "{\"error\":{\"message\":\"合成服务暂不可用\"}}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "http"
+      }
+    },
+    {
+      "id": "pcie-json-text",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"0\",\"message\":\"success\",\"data\":{\"content\":\"  非流式合成\\n```原文```  \"},\"requestId\":\"fixture-pcie-chat\",\"timestamp\":0,\"extension\":{\"ignored\":true}}"
+      },
+      "expected": {
+        "text": "  非流式合成\n```原文```  ",
+        "outcome": "success",
+        "bodyDelivered": true,
+        "terminal": "response",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "pcie-json-empty-string",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"0\",\"message\":\"success\",\"data\":{\"content\":\"\"},\"requestId\":\"fixture-pcie-chat\",\"timestamp\":0}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "success",
+        "bodyDelivered": false,
+        "terminal": "response",
+        "failureKind": null
+      }
+    },
+    {
+      "id": "pcie-json-error",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"AI-FAILED\",\"message\":\"合成代理失败\",\"data\":null,\"requestId\":\"fixture-pcie-error\",\"timestamp\":0}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "upstream"
+      }
+    },
+    {
+      "id": "pcie-json-missing-content",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"0\",\"message\":\"success\",\"data\":{},\"requestId\":\"fixture-pcie-missing\",\"timestamp\":0}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "pcie-json-null-content",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"0\",\"message\":\"success\",\"data\":{\"content\":null},\"requestId\":\"fixture-pcie-chat\",\"timestamp\":0}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "pcie-json-invalid-content",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"0\",\"message\":\"success\",\"data\":{\"content\":17},\"requestId\":\"fixture-pcie-chat\",\"timestamp\":0}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "pcie-json-invalid-json",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 200,
+        "contentType": "application/json",
+        "body": "{\"code\":\"0\",\"data\":"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "protocol"
+      }
+    },
+    {
+      "id": "pcie-json-http-error",
+      "kind": "nonstream",
+      "input": {
+        "protocol": "pcie-chat-json",
+        "httpStatus": 403,
+        "contentType": "application/json",
+        "body": "{\"code\":\"FORBIDDEN\",\"message\":\"合成拒绝访问\",\"data\":null,\"requestId\":\"fixture-pcie-http\",\"timestamp\":0}"
+      },
+      "expected": {
+        "text": "",
+        "outcome": "failure",
+        "bodyDelivered": false,
+        "terminal": "error",
+        "failureKind": "http"
+      }
+    }
+  ]
+}

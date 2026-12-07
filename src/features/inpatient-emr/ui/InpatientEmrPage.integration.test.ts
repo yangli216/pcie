@@ -238,7 +238,163 @@ afterEach(() => {
   root?.remove();
   app = null;
   root = null;
+  vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it.each([
+  { scenario: 'current local time', recordTime: undefined, expected: '2026-12-03 00:07', enabled: false, control: 'date' },
+  { scenario: 'explicit backdated time', recordTime: '2026-11-29 23:56', expected: '2026-11-29 23:56', enabled: true, control: 'datetime' },
+])('uses $scenario for the record heading, HIS query and narrative prompt', async ({ recordTime, expected, enabled, control }) => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2026, 11, 3, 0, 7));
+  const templateTime = '2026-05-09 14:45';
+  const admissionTime = '2026-04-16 17:23';
+  const historyTime = '2026-05-08 08:20';
+  const expectedDate = expected.split(' ')[0];
+  const titleId = enabled ? 'SYN-DOC-TIME' : '病程标题时间';
+  const titleName = enabled ? '病程记录操作时间' : '病程标题时间';
+  const fetchInpatientEmrContext = vi.fn().mockResolvedValue({
+    patient: { patientId: 'SYN-PATIENT' },
+    previousRecords: { recentNotes: [{ recordTime: historyTime, plainText: '合成历史病程' }] },
+  });
+  boundary.hisAdapter.mockReturnValue({ fetchInpatientEmrContext });
+  const lookup = deferred();
+  boundary.resolve.mockImplementation(async () => {
+    await lookup.promise;
+    return { cacheHit: true, fields: [
+      { id: titleId, aiSuitable: enabled }, { id: '入院时间', aiSuitable: false }, { id: '病程记录文本', aiSuitable: true },
+    ] };
+  });
+  const firstChunk = deferred();
+  const endStream = deferred();
+  const narrative = `合成病程记录（${expectedDate}）`;
+  boundary.stream.mockImplementation(async (_messages, onChunk) => {
+    await firstChunk.promise;
+    onChunk(JSON.stringify({ [titleId]: templateTime, 病程记录文本: narrative }));
+    await endStream.promise;
+  });
+  mountPage({
+    ...request(), recordTime, hisContext: undefined,
+    htmlContent: `<table data-article="病程基本信息"><tbody><tr><td><strong><span data-id="${titleId}" data-type="${control}" data-name="${titleName}">[<span class="tag-value flatpickr-input">${templateTime}</span>]</span></strong></td></tr></tbody></table>`
+      + `<p data-id="入院时间" data-type="datetime"><span class="tag-value">${admissionTime}</span></p>`
+      + '<p data-id="病程记录文本" data-type="text"><span class="tag-value"></span></p>',
+  });
+  await vi.waitFor(() => expect(boundary.resolve).toHaveBeenCalled());
+  expect(fetchInpatientEmrContext).toHaveBeenCalledWith(expect.objectContaining({ recordTime: expected, recordDate: expectedDate }));
+  expect(previewField(titleId).textContent).toBe('');
+  expect(previewField('入院时间').textContent).toBe(admissionTime);
+  lookup.resolve();
+  await vi.waitFor(() => expect(boundary.stream).toHaveBeenCalledTimes(1));
+  expect(previewField(titleId).textContent).toBe(expected);
+  expect(previewField(titleId).getAttribute('contenteditable')).toBe('false');
+  firstChunk.resolve();
+  await vi.waitFor(() => expect(previewField('病程记录文本')?.textContent).toBe(narrative));
+  const prompt = boundary.stream.mock.calls[0][0][1].content;
+  expect(prompt).toContain(`本次病历记录书写时间：${expected}`);
+  expect(prompt).toContain(`本次病历记录书写日期：${expectedDate}`);
+  expect(prompt).toContain(historyTime);
+  expect(previewField(titleId).textContent).toBe(expected);
+  expect(previewField('入院时间').textContent).toBe(admissionTime);
+  expect(writebackButton().disabled).toBe(true);
+  endStream.resolve();
+  await vi.waitFor(() => expect(writebackButton().disabled).toBe(false));
+  expect(previewField(titleId).textContent).toBe(expected);
+  expect(previewField(titleId).getAttribute('contenteditable')).toBe(String(enabled));
+  writebackButton().click();
+  await vi.waitFor(() => expect(completeCalls()).toHaveLength(1));
+  const first = completeCalls()[0][1].result;
+  expect(first.fieldValues).toEqual({ 病程记录文本: narrative, ...(enabled ? { [titleId]: expected } : {}) });
+  if (enabled) {
+    feedback({ consultationId: first.consultationId, requestId: first.requestId, status: 'failed' });
+    await nextTick();
+    const title = previewField(titleId);
+    title.textContent = '2026-11-29 23:50';
+    title.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    await nextTick();
+    root!.querySelector<HTMLButtonElement>('[title="补充要点并重新生成"]')!.click();
+    await nextTick();
+    root!.querySelector<HTMLButtonElement>('.regenerate-footer .is-primary')!.click();
+    await vi.waitFor(() => expect(boundary.stream).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(writebackButton().disabled).toBe(false));
+    expect(previewField(titleId).textContent).toBe('2026-11-29 23:50');
+    writebackButton().click();
+    await vi.waitFor(() => expect(completeCalls()).toHaveLength(2));
+    expect(completeCalls()[1][1].result.fieldValues).toEqual({ 病程记录文本: narrative, [titleId]: '2026-11-29 23:50' });
+  }
+});
+
+it('writes the daily narrative without its model-generated heading and preserves a doctor-entered date on retry', async () => {
+  const original = request();
+  const initialHisTitle = '2026-12-04 16:26';
+  const writingTime = '2026-12-04 16:54';
+  const narrative = '患者自述本次不适较前减轻。2026年12月2日复查时仍有不适。';
+  boundary.resolve.mockResolvedValue({ cacheHit: true, fields: [
+    { id: '病程标题时间', aiSuitable: false }, { id: '病程记录文本', aiSuitable: true },
+  ] });
+  boundary.stream.mockImplementationOnce(async (_messages, onChunk) => {
+    onChunk(JSON.stringify({ 病程记录文本: `2026年12月4日16时54分，${narrative}` }));
+  });
+  mountPage({
+    ...original, recordTime: writingTime,
+    htmlContent: `<table data-article="病程基本信息"><tbody><tr><td><strong><span data-id="病程标题时间" data-name="病程标题时间" data-type="date">[<span class="tag-value flatpickr-input">${initialHisTitle}</span>]</span></strong></td></tr></tbody></table>`
+      + '<p data-id="病程记录文本" data-name="病程记录文本" data-type="text"><span class="tag-value"></span></p>',
+  });
+  await vi.waitFor(() => expect(writebackButton().disabled).toBe(false));
+  expect(previewField('病程标题时间').textContent).toBe(writingTime);
+  const body = previewField('病程记录文本');
+  expect(body.textContent).toBe(narrative);
+  writebackButton().click();
+  await vi.waitFor(() => expect(completeCalls()).toHaveLength(1));
+  const first = completeCalls()[0][1].result;
+  expect(first.fieldValues).toEqual({ 病程记录文本: narrative });
+
+  feedback({ consultationId: first.consultationId, requestId: first.requestId, status: 'failed' });
+  await nextTick();
+  const doctorText = `2026年12月4日16时54分，医生手工补记。\n${narrative}`;
+  body.textContent = doctorText;
+  body.dispatchEvent(new InputEvent('input', { bubbles: true }));
+  await nextTick();
+  expect(previewField('病程记录文本').textContent).toBe(doctorText);
+  writebackButton().click();
+  await vi.waitFor(() => expect(completeCalls()).toHaveLength(2));
+  expect(completeCalls()[1][1].result.fieldValues).toEqual({ 病程记录文本: doctorText });
+});
+
+it('writes the six-line daily note without its repeated timestamp and name, retaining prescription separators', async () => {
+  const patientName = '林知夏';
+  const writingTime = '2026-12-04 17:11';
+  const clinicalOpening = '今日精神状态平稳，主诉腰部疼痛较前略有缓解，无明显下肢放射痛。';
+  const active = Array.from({ length: 15 }, (_, index) => {
+    const name = `合成药味${String(index + 1).padStart(2, '0')}`;
+    return { name, dose: '10', unit: 'g', displayText: `${name} 10g`, orderId: `SYN-${index}`,
+      groupId: 'SYN-HERBAL', orderType: '中药饮片', status: '新开' };
+  });
+  const rows = [
+    '合成药味01 10g；合成药味02 10g；合成药味03 10g；合成药味04 10g',
+    '合成药味05 10g；合成药味06 10g；合成药味07 10g；合成药味08 10g',
+    '合成药味09 10g；合成药味10 10g；合成药味11 10g；合成药味12 10g',
+    '合成药味13 10g；合成药味14 10g；合成药味15 10g',
+  ];
+  const preparation = '煎药机煎药，共3剂，每日1剂，分早中晚3次服。';
+  const firstLine = `患者${clinicalOpening}本次新开中药方如下：`;
+  const original = [`${writingTime}，患者${patientName}${clinicalOpening}本次新开中药方如下：`, ...rows, preparation].join('\n');
+  const expected = [firstLine, rows[0] + '；', rows[1] + '；', rows[2] + '；', rows[3] + '。', preparation].join('\n');
+  boundary.stream.mockImplementationOnce(async (_messages, onChunk) => {
+    onChunk(JSON.stringify({ 病程记录文本: original }));
+  });
+  mountPage({
+    ...request(), templateName: '每日病程录', recordTime: writingTime,
+    htmlContent: '<h3><span data-id="病程标题时间" data-type="date">[<span class="tag-value">2026-12-04 16:26</span>]</span></h3>'
+      + '<p><span data-id="病程记录文本" data-type="text"><span class="tag-value"></span></span></p>',
+    hisContext: { patient: { patientId: 'SYN-PATIENT', name: patientName }, orders: { active } },
+  });
+  await vi.waitFor(() => expect(writebackButton().disabled).toBe(false));
+  expect(previewField('病程记录文本').textContent).toBe(expected);
+  expect(previewField('病程标题时间').textContent).toBe(writingTime);
+  writebackButton().click();
+  await vi.waitFor(() => expect(completeCalls()).toHaveLength(1));
+  expect(completeCalls()[0][1].result.fieldValues).toEqual({ 病程记录文本: expected });
 });
 
 it('keeps failed partial drafts editable and preserves the existing doctor writeback and exact HIS receipt flow', async () => {

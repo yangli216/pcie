@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{command, AppHandle, Manager};
+use tauri::{command, AppHandle};
 use uuid::Uuid;
 
 const LOG_FILE_NAME: &str = "his-integration.jsonl";
@@ -196,10 +196,7 @@ fn short_uuid() -> String {
 }
 
 fn log_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?
+    let dir = crate::resolve_app_data_dir(app)?
         .join("his-integration-logs");
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     Ok(dir)

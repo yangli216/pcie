@@ -1,3 +1,4 @@
+import { getTestModeConfig } from '@/testBridge/config';
 type LegacyGetUserMedia = (
     constraints: MediaStreamConstraints,
     successCallback: (stream: MediaStream) => void,
@@ -210,6 +211,7 @@ export function getMicrophoneErrorMessage(error: unknown): string {
 }
 
 export class AudioRecorder {
+    private simulatedCapture = false;
     private stream: MediaStream | null = null;
     private audioContext: AudioContext | null = null;
     private analyser: AnalyserNode | null = null;
@@ -235,6 +237,11 @@ export class AudioRecorder {
 
     async start(): Promise<void> {
         if (this.isRecordingInternal) return;
+        if (getTestModeConfig()?.mockAudioCapture) {
+            this.simulatedCapture = true;
+            this.isRecordingInternal = true;
+            return;
+        }
         console.time('[AudioRecorder] total start');
 
         try {
@@ -308,6 +315,12 @@ export class AudioRecorder {
     }
 
     async stop(): Promise<Blob> {
+        if (this.simulatedCapture) {
+            this.simulatedCapture = false;
+            this.isRecordingInternal = false;
+            const silence = new Float32Array(1600);
+            return this.exportWAV([silence], silence.length);
+        }
         return new Promise((resolve) => {
             if (!this.isRecordingInternal && !this.stream) {
                 resolve(new Blob([], { type: 'audio/wav' }));

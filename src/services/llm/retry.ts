@@ -1,6 +1,8 @@
+import { checkRequestSignal, RequestFailure, waitForRequest } from '@shared/lib/requestControl';
 import { DEFAULT_RETRY_CONFIG, type RetryConfig } from './types';
 
 function isRetryableError(error: any): boolean {
+  if (error instanceof RequestFailure) return error.kind === 'transport' && !error.bodyDelivered;
   if (error instanceof TypeError && error.message.includes('fetch')) {
     return true;
   }
@@ -17,17 +19,20 @@ function isRetryableError(error: any): boolean {
 export async function retryWithBackoff<T>(
   fn: () => Promise<T>,
   config: RetryConfig = DEFAULT_RETRY_CONFIG,
-  onRetry?: (attempt: number, error: any) => void
+  onRetry?: (attempt: number, error: any) => void,
+  control?: { signal?: AbortSignal; canRetry?: () => boolean },
 ): Promise<T> {
   let lastError: any;
 
   for (let attempt = 0; attempt <= config.maxRetries; attempt++) {
     try {
-      return await fn();
+      checkRequestSignal(control?.signal);
+      return await waitForRequest(fn(), control?.signal);
     } catch (error: any) {
       lastError = error;
 
-      if (attempt === config.maxRetries || !isRetryableError(error)) {
+      checkRequestSignal(control?.signal);
+      if (control?.canRetry?.() === false || attempt === config.maxRetries || !isRetryableError(error)) {
         throw error;
       }
 
@@ -42,7 +47,9 @@ export async function retryWithBackoff<T>(
 
       console.warn(`API 调用失败，${delay}ms 后进行第 ${attempt + 1} 次重试:`, error.message || error);
 
-      await new Promise(resolve => setTimeout(resolve, delay));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { await waitForRequest(new Promise(resolve => { timer = setTimeout(resolve, delay); }), control?.signal); }
+      finally { clearTimeout(timer); }
     }
   }
 

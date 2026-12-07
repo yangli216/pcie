@@ -1,5 +1,8 @@
 import { createApp } from "vue";
 import App from "./App.vue";
+import { loadTestModeConfig } from './testBridge/config';
+import { ensureRegionalConnectionDefaults, getRegionalConnectionConfig, saveRegionalConnectionConfig } from "./services/regionalClient";
+import { initializeRegionalRuntime } from "./services/regionalRuntime";
 
 // 离线图标集：预注册本地 JSON，避免内网环境从 Iconify CDN 拉取
 import { addCollection } from "@iconify/vue/offline";
@@ -35,18 +38,27 @@ app.config.errorHandler = (err, _instance, info) => {
   console.warn('[Vue] Caught component error in', info, err);
 };
 
-app.mount("#app");
-
-// 服务端客户端初始化（异步，不阻塞渲染）
-import { ensureRegionalConnectionDefaults } from "./services/regionalClient";
-import { initializeRegionalRuntime } from "./services/regionalRuntime";
-
-ensureRegionalConnectionDefaults();
-
-initializeRegionalRuntime().then((config) => {
-  if (config) {
-    console.log('[App] Server runtime initialization complete');
+async function startApp() {
+  const config = await loadTestModeConfig();
+  if (config?.enabled) {
+    if (config.regionalBaseUrl || config.regionalOrgCode) {
+      const defaults = getRegionalConnectionConfig();
+      saveRegionalConnectionConfig({
+        baseUrl: config.regionalBaseUrl || defaults.baseUrl,
+        orgCode: config.regionalOrgCode || defaults.orgCode,
+      });
+    }
+    const { startFlowbenchBridge } = await import('./testBridge/flowbenchBridge');
+    await startFlowbenchBridge();
   }
-}).catch(err => {
-  console.warn('[App] Server runtime init failed; server-backed capabilities remain unavailable:', err);
-});
+
+  app.mount("#app");
+  ensureRegionalConnectionDefaults();
+  initializeRegionalRuntime().then((runtime) => {
+    if (runtime) console.log('[App] Server runtime initialization complete');
+  }).catch(err => {
+    console.warn('[App] Server runtime init failed; server-backed capabilities remain unavailable:', err);
+  });
+}
+
+void startApp();

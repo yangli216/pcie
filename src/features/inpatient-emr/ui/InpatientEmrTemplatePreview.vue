@@ -149,7 +149,7 @@ watch(
 
 <style scoped>
 .html-preview { flex: 1 0 auto; min-width: 0; min-height: 360px; overflow-x: auto; padding: 24px 28px; border: 1px solid #e2e8f0; border-radius: 12px; background: #fff; color: #1f2937; font-size: 15px; line-height: 1.75; overflow-wrap: anywhere; }
-.html-preview :deep(.inpatient-emr-field--ai) { min-width: 2em; padding: 1px 3px; border-radius: 3px; outline: 1px dashed #60a5fa; outline-offset: 1px; background: #eff6ff; white-space: pre-wrap; }
+.html-preview :deep(.inpatient-emr-field--ai) { min-width: 2em; padding: 1px 3px; border-radius: 3px; outline: 1px dashed #60a5fa; outline-offset: 1px; background: #eff6ff; white-space: pre-wrap !important; }
 .html-preview :deep(.tag-marker) { opacity: .4; }
 .html-preview :deep([data-inpatient-emr-field-id].is-editable) { cursor: text; }
 .html-preview :deep([data-inpatient-emr-field-id][data-field-state="edited"]) { outline-style: solid; outline-color: #94a3b8; background: #fff; }

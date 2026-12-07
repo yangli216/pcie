@@ -1,5 +1,6 @@
 import { nextTick, ref, type Ref } from 'vue';
 import { ANIMATION } from '@/constants/animation';
+import { getTestModeConfig } from '@/testBridge/config';
 import {
   getVoiceInteractionWindowSize,
   getWindowSizeConstraints,
@@ -44,6 +45,7 @@ export function useWindowTransitionCoordinator(options: WindowTransitionCoordina
   let terminalBallPending = false;
 
   const getFadeDelay = (): number => {
+    if (getTestModeConfig()?.enabled) return 0;
     if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       return 0;
     }

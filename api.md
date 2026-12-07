@@ -39,13 +39,34 @@
 约束说明：
 
 1. 全医慧助（PCIE）必须先在医生本机启动，否则接口不可访问。
-2. 当前服务只监听 `127.0.0.1:8081`，默认供本机 HIS / 联调页调用。
+2. 日常运行时服务只监听 `127.0.0.1:8081`，供本机 HIS / 联调页调用。
 3. `/api/consultation/events/ws` 是唯一结果通道。桌面端以内存事件队列保留最近事件，SDK 断线重连时携带最后消费的 `event.id` 补发；不提供 HTTP 长轮询结果接口。
 4. 接诊类 REST 接口的同步响应仍回传 `idPi / patientId` 作为基础 `consultationId`；进入前端结果/回执链路后，桌面端会优先使用当前就诊锚点 `idVis / visitId`，缺失时回退到 `idPi / patientId`。
    如果 HIS 存在“同患者多次接诊”场景，必须传入 `idVis`，避免旧就诊结果或回执误命中当前就诊。
 5. 当前 Bridge 会为业务接口生成 `traceId` 并写入本地 HIS 集成日志，方便三方 HIS / PHIS 联调时按一次调用链路排查请求、响应和错误。
 6. Bridge 与 SDK 对外展示的失败信息应使用可读中文说明，并优先带出 `traceId`；底层网络异常、Rust/JavaScript 异常、PHIS 原始错误体和堆栈只进入本地 HIS 集成日志，不应作为唯一错误提示直接展示给医生或 HIS 操作员。
 7. 本地 Bridge 只承担 HIS/SDK 接入，不提供 AI、语音或知识库第三方代理；历史 `/api/pmphai/*` 路由已删除。PMPHAI 统一通过设备签名后的 `PCIE Server /v1/knowledge/pmphai/*` 调用。
+
+### 隔离桌面录放接口
+
+仅 `PCIE_TEST_MODE=1` 启用隔离实例。启动器应指定空闲的回环端口 `PCIE_BRIDGE_PORT` 和独立的 `PCIE_TEST_DATA_DIR`。有效端口为 1–65535，缺失或无效时打印警告并使用 8081。设置文件、SQLite、默认录音目录与 HIS 日志使用指定目录。省略目录时，原生数据路径回退到应用默认目录，前端设置仅存于内存。测试 WebView 使用临时浏览数据。可用 `PCIE_REGIONAL_BASE_URL` 和 `PCIE_REGIONAL_ORG_CODE` 预置服务器和机构，设备注册和业务请求沿用既有签名链路。测试语音默认使用静音 WAV，`PCIE_TEST_MOCK_AUDIO=0` 使用实际麦克风。
+
+同时设置非空的 `PCIE_TEST_DRIVER_TOKEN` 才注册以下回环接口。每个请求须提供 `x-flowbench-token`，鉴权失败返回 403 和 `FORBIDDEN`。前缀为 `/__flowbench/test`。
+
+| 方法与路径 | 输入与输出 |
+| --- | --- |
+| GET `/status` | 当前视图、主窗口物理像素边界、活动接诊/就诊/请求 ID、结果是否存在与事件数。WebView 启动中视图可为空。 |
+| POST `/window` | `{"action":"bounds"}` 查询位置和尺寸。`{"action":"move","x":120,"y":160}` 返回实读的 `before` 和 `after`。 |
+| GET `/events` | 按队列顺序返回 `events`，含事件 ID、关联 ID、类型、动作、回执状态、安全消息摘要、终态和时间戳。可重复读取。 |
+| POST `/session` | `mode` 为 `record` 或 `replay`，可传 `sensitiveSelectors`。启动新会话并清空上一会话的录制缓冲。 |
+| POST `/drain` | 返回 `{problem, events}` 并取走已提交步骤，`final: true` 同时提交最后一个正在编辑的字段。每步含 `at`、`label`、`payload: {action, target, ...}`，可换值步骤另含 `input: {action, value, constraints}`。 |
+| POST `/perform` | replay 会话提交录制的 `payload` 及 `value` 或 `checked`。`timeoutMs` 默认 8000，上限 60000。动作支持 `click / fill / select / check / press`。 |
+
+会话、取步和执行请求由主窗口应答。主窗口启动监听完成前，`currentView` 为空，驱动应等待就绪再打开会话。控件未找到、多匹配、禁用或参数错误返回 4xx，错误体含 `status: "blocked"` 和具体 `error`。WebView 失联或未确认结果返回 5xx 与 `status: "unknown"`。测试端通过稳定字段 ID、段落标题或按钮属性定位，跳过密码、密钥和会话指定的敏感控件。
+
+重放时可直接使用录制事件的 `payload.target`。动态模板控件以 `kind`（`outpatient-select` 或 `outpatient-editable`）和 `fieldId` 定位。点击后才出现的病历编辑框使用 `{"kind":"annotated-textbox","title":"主诉"}`，有模板 ID 时同时携带 `fieldId`。勾选操作使用布尔 `checked`，例如 `{"action":"check","target":{"kind":"checkbox","attr":"label","key":"诊断"},"checked":true}`。按钮可按稳定属性定位，例如 `{"action":"click","target":{"kind":"button","attr":"title","key":"结束接诊"}}`。
+
+`/events` 每项含 `id`、`consultationId`、`requestId`、`resultType`、`emrType`、`referenceType`、`action`、`referenceStatus`、`referenceMessage`、`terminal` 和 `timestamp`。同一回写的请求与回执通过 `consultationId` 和 `requestId` 关联。HIS 填写的自由文本可能含病历，`referenceMessage` 按回执状态给出固定摘要，缺少原始消息时为 `null`。
 
 ## 3. 推荐接入顺序
 
@@ -945,7 +966,7 @@ SDK 调用：`sdk.generateInpatientEmr({ admissionId, templateId, templateName, 
 | `templateId` | String | 是 | 病历模板主键；后端模板解析缓存以该字段作为唯一缓存依据 |
 | `templateName` | String | 是 | 模板名称，如 `日常病程记录`；会随模板解析结果保存到后端模板缓存 |
 | `htmlContent` | String | 是 | 当前病历模板 HTML，桌面端会解析其中带 `data-id` 的模板字段；会作为原生模板内容保存到后端，供管理端查看源码和 HTML 预览 |
-| `recordTime` | String | 否 | 本次病程记录书写时间，如 `2026-06-10 15:25`；未传时桌面端使用当前系统时间。生成正文会以该日期作为“今日 / 本次查房日期”，避免把历史体温单日期误写成今日 |
+| `recordTime` | String | 否 | 本次病程记录书写时间，如 `2026-06-10 15:25`；未传时桌面端使用当前系统时间。模板标题的书写时间和正文中“今日”的日期均取自本次生成使用的 `recordTime`；补记时可指定历史日期。PHIS 的“病程基本信息”中，“病程标题时间”即本次书写时间，按模板原格式显示日期及时分；仅日期控件展示日期，仅时刻控件展示时分 |
 | `doctorSupplement` | String | 否 | 医生补充的本次病历书写要点，通常由桌面端“重新生成”弹窗录入或语音转写得到；AI 生成时作为高优先级补充上下文，但仍不得扩展为未提供事实 |
 | `allowGenerateWithoutExternalBasis` | Boolean | 否 | 历史桌面端重生成标记，兼容旧请求。住院病历首次及重新生成均可直接使用当前可用资料 |
 | `contextPolicy` | Object | 否 | 住院上下文裁剪策略，如 `maxDays`、`previousNoteLimit`、`labLookbackDays`、`orderLookbackDays`；用于避免长住院全量数据进入 AI 上下文 |
@@ -1098,10 +1119,10 @@ HTTP Bridge 受理响应：
 2. 若医生对生成结果不满意，可点击“重新生成”，在桌面端弹窗中手动输入或语音转写补充本次查房要点；桌面端会把补充内容作为 `doctorSupplement` 重新进入 AI 生成，不改变 HIS 原始上下文。即使没有医生补充或门诊引用，初次生成和重新生成也会基于当时已有的住院资料发起模型调用。重新生成保留本次已引用的门诊就诊，医生可以更换或取消。
 3. 入院记录场景下，医生可在“重新生成”弹窗里选择一次门诊就诊作为基础资料。门诊历史默认查询近 7 天，并提供近 1 月、近 3 月切换；PHIS `aiAdapterService/queryVisitHistory` 入参在 `params.dtBgn` 中传时间范围，例如 `[{"limit":-1,"params":{"idPi":"患者ID","dtBgn":["2026-06-08 00:00:00","2026-06-15 23:59:59"]}}]`。桌面端只展示同时有有效诊断和门诊病历文书的就诊记录，无诊断或无文书记录会被过滤。当前 PHIS Adapter 会先根据门诊 `idVis` 调用 `api/phis.aiAdapterService/getLookMedList`，入参为 `[{"idApp":"42","idTet":"租户ID","idHospital":"门诊idVis"}]`，并把返回的 `idMedrecdoc / naMed / titleTime / medType / fgCommit` 等映射为门诊病历文书列表；随后按 `idMedrecdoc` 调用 `api/phis.aiAdapterService/getMedContentLook`，入参为 `[{"idApp":"42","idTet":"租户ID","idMedrecdoc":"文书ID","courseShow":0}]`，读取 `body.data.htmlContent` 作为门诊病历正文。正文转换为纯文本供模型参考，和同次就诊已取得的结构化 SOAP 资料一并使用。文书正文暂不可用时仍保留已取得的结构化病史，目录单独标记。
 4. 医生在原始模板上编辑 AI 字段值，核对后点击“一键回写”。字段来源标记仅用于界面展示。非 AI 字段仍只读，生成及等待回执期间不可编辑。当前回写前质控暂不启用，医生确认后直接产生 `record-confirmed`。同时 `sdk.generateInpatientEmr(...)` 返回的 Promise 会 resolve 这份 payload。其中 `resultType` 固定为 `record-confirmed`，`referenceType/action` 固定为 `batch`，`emrType` 为 `inpatient-emr`。
-5. `record-confirmed.payload.fieldValues` 为 `{ [data-id]: value }` 的结构化字段取值；仅包含本次传入 `htmlContent` 中真实存在、且模板解析结果标记为适合 AI 生成的字段，若医生在预览中编辑过 AI 字段，以编辑后的文本为准。
+5. `record-confirmed.payload.fieldValues` 为 `{ [data-id]: value }` 的结构化字段取值；仅包含本次传入 `htmlContent` 中真实存在、且模板解析结果标记为适合 AI 生成的字段，若医生在预览中编辑过 AI 字段，以编辑后的文本为准。已开启的文书书写时间栏使用本次书写时间作为草稿值，即使模型返回旧日期也采用该草稿值；同一份草稿重新生成时保留医生对已开启时间栏的手工修订（含清空）。关闭的时间栏只在预览中填充。
 6. 住院病历回写事件不返回 `htmlContent`；HIS 侧按当前编辑器模板自行用 `data-id` 定位并回填文本。
 7. HIS 完成回填后，建议调用 `POST /api/consultation/reference-feedback`，带回相同 `consultationId` 与 `requestId`。回执时 `referenceType` 可传 `batch`，也可留空由 Bridge 按 `batch` 处理；桌面端收到成功回执后会从病历生成界面收起回小球状态。
-8. 病程正文生成时，`recordTime` 的日期是“今日 / 本次查房日期”的唯一依据；若体温单最新记录早于该日期，只能表述为“最近一次体温单记录（YYYY-MM-DD）”，不得写成“今日（历史日期）查房”。
+8. 病程正文生成时，`recordTime` 的日期是“今日 / 本次查房日期”的唯一依据；若体温单最新记录早于该日期，只能表述为“最近一次体温单记录（YYYY-MM-DD）”，不得写成“今日（历史日期）查房”。日常病程模板有独立书写时间栏时，预览与 `record-confirmed.fieldValues` 使用同一份正文，AI 在段首重复的本次书写时间只在标题栏展示；临床事件时间及医生主动编辑的文字原样回写。病程正文起句按本次已有姓名省去重复称名。处方仍以纯文本回写，字段中保留药味间的分隔符和原始换行；宿主编辑器应在保存重载及打印时保留换行显示。
 9. 历史病历中 `medType=2` 的病案首页不进入 AI 上下文；`medType=0` 入院记录建议提取 `chiefComplaint`、`presentIllness` 和 `structuredSections`，不要只传整篇 HTML 文本。
 10. 正文生成按当前模板字段 ID 和后台最终 AI 开关执行；初次语义分类只是未配置字段的建议，不参与最终模型指令；字段不携带 `presetStatus`，解析结果中的临时未决字段集合不进入模板登记请求。后台最终 `aiSuitable` 是唯一生成开关，显式关闭优先，旧分类属性在兼容响应中被忽略。模型任务保留字段 `type`，其中 `number` 字段的默认及自定义提示词都附带纯数值字符串约束：单位由模板展示，不附单位、字段名、范围或说明；缺少可靠数值时返回空字符串，不自行换算单位。文本字段仍可按正文要求书写单位；`fieldValues` 继续使用字符串值，不做结果去单位或强转。提示词要求按模板字段 ID 输出 JSON。客户端接收模型实际返回的可映射字段值，数值和布尔标量按原字面文本进入草稿，允许缺键、空串与部分返回；模板范围外的键不参与回填。入院记录可据住院登记和本次诊断在现病史中写明有来源的就诊背景，症状及病程只使用已记录的事实。至少一个目标字段有正文才显示已生成。目标字段全空或模型返回空字段表时，模板进入待补充状态，医生可以直接编辑或补充依据后重新生成。回复无法映射到当前模板时提示核对返回格式并重新生成。传输失败保留已收到的部分并提示失败。医生仍按既有流程核对、编辑并确认回写。Bridge 的成功响应只表示入口请求已接收，不表示模型字段或 HIS 回填完成。
 

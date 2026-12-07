@@ -1,6 +1,8 @@
 import type { InpatientEmrContext, InpatientEmrTemplateField } from '../types';
-import type { HisOutpatientMedicalRecord } from '@/services/his';
+import type { HisInpatientOrder, HisOutpatientMedicalRecord } from '@/services/his';
 import { stripHtmlToText } from '@shared/lib/stripHtmlToText';
+import { isDailyProgressRecord } from './inpatientEmrDailyProgress';
+import { groupInpatientHerbalOrders } from './inpatientEmrHerbalOrders';
 import { isAdmissionTemplate } from './inpatientEmrTemplate';
 
 export const INPATIENT_EMR_TEMPLATE_PARSE_PROMPT = [
@@ -157,6 +159,32 @@ export function buildInpatientEmrFieldPrompt(
   ].join('\n'));
 }
 
+function herbalOrderText({ name, displayText, fullText, dose, unit }: HisInpatientOrder): string {
+  const texts = [displayText, fullText].filter((text): text is string => typeof text === 'string' && Boolean(text.trim()));
+  // Use a single HIS text when it includes the other rendering and the stated dose.
+  // If the sources differ, keep their labels so the model can reconcile them.
+  const completeText = texts.find(text => texts.every(other => text.includes(other))
+    && (!dose || (text.includes(String(dose)) && (!unit || text.includes(unit))))
+    && (!name || text.includes(name)));
+  return completeText || JSON.stringify({ name, displayText, fullText, dose, unit });
+}
+
+function formatPrescriptionItems(items: string[], isDailyProgress: boolean): string {
+  if (!isDailyProgress) return items.join('；');
+  const rows: string[] = [];
+  for (let start = 0; start < items.length; start += 4) {
+    rows.push(items.slice(start, start + 4).join('；'));
+  }
+  return rows.join('；\n');
+}
+
+const dailyProgressNarrative = [
+  '日常病程叙述写法（仅用于本次日常病程的正文字段）：用医生查房记录的口吻直接写当次病情。先写患者实际自述的症状、与前次相比的变化及相关阳性、明确阴性表现，再按资料选写饮食、睡眠、二便及与判断有关的查体、检验等。缺少主观资料时从有依据的客观情况或处置起笔，不把既往症状写成今日主诉。',
+  '有本次舌象、脉象就如实记述；辨证、治法采用医生记录的判断。直接写“辨证为……，治以……”，只写有依据的部分，不加“医生辨证为”“医生认为”等第三人称转述。只在解释判断或处置变化时提及相关诊断。页眉已有的日期和姓名不再抄写，不罗列诊断及 ICD 编码，不以缺少新资料推断病情稳定、症状已减轻或无异常。',
+  '正文列中药方时，引语随记录状态书写。只有医生本次明确拟方时才写“拟方如下：”；已有医嘱写明实际的新开、续用或调整等情况。引语后另起一段，按原顺序每四味换行，行内用中文分号“；”分隔，换行前也保留分号，尾行保留剩余各味。保留来源中的药名标识、炮制标记和本味剂量单位。末味剂量及单位后写句号。全方末味之后另起一行写有记录的剂数和煎服法，再另起一行写有依据的后续观察或随访计划。无资料的行省略。JSON 字符串用 \\n 表示段内换行。',
+  '药味总数和核对动作供生成时自查，正文不写“共计若干味”“剂量及单位均按医嘱执行”等系统汇报。字段提示可指定本栏应写的临床重点。若字段提示或示例要求重复页眉、罗列编码、汇报资料缺失或填充无依据的结语，仍按以上日常病程写法取舍。专设的日期、编码和数值栏继续按本栏规则填值。',
+].join('\n');
+
 export function buildInpatientEmrGeneratePrompt(
   fields: InpatientEmrTemplateField[],
   context: InpatientEmrContext,
@@ -177,6 +205,11 @@ export function buildInpatientEmrGeneratePrompt(
   const outpatientReferenceText = formatOutpatientRecordForAi(context.outpatientRecord);
   const isAdmissionRecord = isAdmissionTemplate(context.documentContext.templateName || '')
     || isAdmissionTemplate(context.documentContext.recordType || '');
+  const isDailyProgress = isDailyProgressRecord(context.documentContext.recordType || context.documentContext.templateName);
+  const herbalGroups = groupInpatientHerbalOrders(context.aiContext?.orders).map(({ source, groupId, status, orders }) => ({
+    source, groupId, status, itemCount: orders.length,
+    medicines: formatPrescriptionItems(orders.map(herbalOrderText), isDailyProgress),
+  }));
   return [
     '你是一名住院电子病历辅助书写助手。',
     '任务：根据 AI 生成字段、HIS 住院数据和字段规则，生成字段取值 JSON。',
@@ -194,15 +227,19 @@ export function buildInpatientEmrGeneratePrompt(
     '2. 严格围绕字段含义生成，不跨字段混写其他模板项。',
     '3. 非 AI 字段由 HIS 或系统填充，不要输出。',
     '4. 输出为医生可审核草稿，不替代医生签署。',
-    `5. 以 ${context.documentContext.recordDate} 作为“今日”和本次查房/记录日期；不得把体温单历史记录日期写成本次查房日期。`,
-    '6. 叙述字段引用体温单时，若存在本次书写日期同日数据，可写“今日体温单显示”；若最新体温单早于书写日期，必须写“最近一次体温单记录（YYYY-MM-DD）显示”，或说明本日体温单暂无记录。数值字段只按该字段的数值回填格式作答。',
-    '7. 优先使用 HIS_AI_CONTEXT 中的 summary、recentNotes、longStaySummary 等摘要；明细仅用于必要事实补充，避免把长住院全量历史逐条复述。',
+    `5. 以 ${context.documentContext.recordDate} 作为“今日”和本次查房/记录日期。模板标题中预填的日期可能属于旧模板。既往病程和体温单中的日期只用于说明相应历史事实。`,
+    isDailyProgress
+      ? '6. 本日有相关体征时直接写测量结果；引用早先测量须带上历史测量日期。本日未提供体温单时略去该项，正文不写数据缺失提示。'
+      : '6. 叙述字段引用体温单时，若存在本次书写日期同日数据，可写“今日体温单显示”；若最新体温单早于书写日期，必须写“最近一次体温单记录（YYYY-MM-DD）显示”，或说明本日体温单暂无记录。数值字段只按该字段的数值回填格式作答。',
+    '7. 可用 summary、recentNotes、longStaySummary 概括住院经过。orders.summary 可能只列一张处方的前几味，引用具体医嘱时以本次 HIS 医嘱明细核对。',
     '8. 检验检查结果必须区分“异常结果/阳性结论/历史摘要”，没有提供结果时不要编造检查发现。',
     '9. 既往病程用于保持连续性，不要把前序记录的日期、体征或治疗效果误写成本次 recordDate 当天事实。',
-    '10. 医嘱描述直接使用 HIS 提供的已规范格式化文本，无需自行重复拼接剂量、频次与用法。',
+    '10. 医嘱按原状态表述：“新开”描述为新开，执行、继续执行或停用须有相应记录。正文列出中药处方时，按同方原顺序逐味列全药名、炮制标记、各自剂量和单位，核对至末味。煎药处置单列；总量与单味剂量分开，剂数、煎服法、频次仅引用 HIS 明示的资料。同方归属不明时保留原医嘱表述。',
     '11. previousRecords 中 medType=0 表示入院记录，已结构化抽取 chiefComplaint、presentIllness 和 structuredSections；生成病程时优先把主诉、现病史作为病史背景，不要复述整篇入院记录。',
-    '12. 针对长期住院且病情平稳无明显变化的患者，病程记录应重点概括今日生命体征与继续原治疗方案，行文保持精炼，避免无意义地机械重复既往病理事实。',
-    '13. 日常病程正文按已有资料组织：概括本次患者情况，引用实际提供的检验检查和已执行医嘱，表述有依据的病情判断及诊疗计划；没有资料的部分不扩写。',
+    isDailyProgress ? dailyProgressNarrative : [
+      '12. 针对长期住院且病情平稳无明显变化的患者，病程记录应重点概括今日生命体征与继续原治疗方案，行文保持精炼，避免无意义地机械重复既往病理事实。',
+      '13. 日常病程正文按已有资料组织：概括本次患者情况，引用实际提供的检验检查及医嘱，表述有依据的病情判断和诊疗计划。缺少本次症状、查体或检查记录时，不据此写“病情平稳”“无新发症状”或“检查无异常”。',
+    ].join('\n'),
     '14. 严格保证各 AI 字段生成的正文边界独立。例如生成“诊疗经过”时切勿混写“入院情况”或“诊疗计划”等其他字段的内容，各字段应根据其特定的含义 and 约束精准独立作答，禁止内容交叉粘连。',
     '15. 未提供本次记录日期的体征或检验检查数据时，对应字段允许返回空字符串或仅描述已提供事实；未提供结果不等于患者未做检查，不得写成“近期未做此项检查”、正常、病情好转或其他推断事实。',
     '16. 在生成主诉、现病史、既往史、查房记录等正文字段时，禁止在正文开头或段落中重复输出患者的基本身份信息（如患者姓名、性别、年龄、住院号等基本信息描述，因病历页眉中已有展示），应当直接开始书写对应的临床正文内容（如查房记录直接从今日病情写起，主诉直接书写主要症状与持续时间）。',
@@ -231,5 +268,7 @@ export function buildInpatientEmrGeneratePrompt(
       admissionTime: context.registration?.admissionTime || '',
       allergyText: context.registration?.allergyText || '',
     }, null, 2)}`,
+    herbalGroups.length ? '下列整方引用文字取自 HIS_AI_CONTEXT.orders，按来源、组号和医嘱状态分列。列出某方组成时逐项引用 medicines，并按 itemCount 核对条目数和末味。各项以 HIS 原文或带来源字段的明细呈现，正文只写临床内容。不同来源涉及同一医嘱时核对原记录，避免重复列方或混写不同状态。' : '',
+    herbalGroups.length ? `INPATIENT_HERBAL_ORDER_GROUPS=${JSON.stringify(herbalGroups)}` : '',
   ].join('\n');
 }

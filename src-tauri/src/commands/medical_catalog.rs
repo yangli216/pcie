@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -82,13 +82,10 @@ pub struct MedicalCatalogSnapshot {
     pub medicine_sync_date: Option<String>,
 }
 
-fn get_db_path(app: &AppHandle) -> PathBuf {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .expect("Failed to get app data dir");
-    std::fs::create_dir_all(&app_data_dir).expect("Failed to create app data directory");
-    app_data_dir.join("medical_catalog.db")
+fn get_db_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = crate::resolve_app_data_dir(app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("medical_catalog.db"))
 }
 
 fn current_timestamp() -> i64 {
@@ -102,8 +99,8 @@ fn ensure_medical_catalog_access(app: &AppHandle) -> Result<(), String> {
     crate::ensure_desktop_service_access(app).map(|_| ())
 }
 
-pub fn init_database(app: &AppHandle) -> SqlResult<()> {
-    let db_path = get_db_path(app);
+pub fn init_database(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let db_path = get_db_path(app)?;
     let mut conn = Connection::open(&db_path)?;
 
     conn.execute_batch(
@@ -847,7 +844,7 @@ pub async fn replace_org_medicine_catalog(
 pub async fn get_medical_catalog_debug_state(app: AppHandle) -> Result<MedicalCatalogDebugState, String> {
     ensure_medical_catalog_access(&app)?;
 
-    let db_path = get_db_path(&app);
+    let db_path = get_db_path(&app)?;
     let db = app.state::<MedicalCatalogDbConnection>();
     let conn = db.0.lock().map_err(|e| e.to_string())?;
 

@@ -182,12 +182,12 @@ export function finishAiTrace(traceId: string, input: FinishAiTraceInput): AiTra
   return stored;
 }
 
-export function failAiTrace(traceId: string, errorMessage: string): AiTraceContext | null {
+export function failAiTrace(traceId: string, errorMessage: string, technicalDetails?: Record<string, unknown>): AiTraceContext | null {
   return finishAiTrace(traceId, {
     success: false,
     errorMessage,
     responseSummary: errorMessage,
-    responsePayload: { errorMessage },
+    responsePayload: { errorMessage, ...technicalDetails },
   });
 }
 

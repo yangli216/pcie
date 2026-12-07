@@ -9,6 +9,9 @@ use tauri_plugin_updater::UpdaterExt;
 use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
 
 mod http_server;
+mod test_mode;
+mod test_driver;
+pub use test_mode::{resolve_app_data_dir, test_mode_enabled};
 mod autostart;
 mod mouse_hover;
 mod win7_window_region;
@@ -789,9 +792,7 @@ async fn save_voice_recording(
 
     let target_dir: PathBuf = match save_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => PathBuf::from(dir),
-        None => app
-            .path()
-            .app_data_dir()
+        None => resolve_app_data_dir(&app)
             .map_err(|e| format!("无法解析应用数据目录: {}", e))?
             .join("voice_recordings"),
     };
@@ -917,17 +918,24 @@ pub fn run() {
         result_tx,
     });
 
-    tauri::Builder::default()
+    let mut context = tauri::generate_context!();
+    let mut builder = tauri::Builder::default()
         .manage(state.clone())
-        .plugin(tauri_plugin_store::Builder::default().build())
-        .plugin(autostart::init())
-        .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = app
-                .get_webview_window("main")
-                .expect("no main window")
-                .set_focus();
-        }))
+        .plugin(tauri_plugin_store::Builder::default().build());
+    if test_mode_enabled() {
+        for window in &mut context.config_mut().app.windows {
+            window.incognito = true;
+        }
+        builder = builder.manage(test_driver::TestDriverState::default());
+    } else {
+        builder = builder
+            .plugin(autostart::init())
+            .plugin(tauri_plugin_deep_link::init())
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                let _ = app.get_webview_window("main").expect("no main window").set_focus();
+            }));
+    }
+    builder
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -935,6 +943,9 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            test_mode::get_test_mode_config,
+            test_driver::flowbench_test_command_result,
+            test_driver::flowbench_test_sleep,
             start_drag,
             get_window_position,
             set_window_position,
@@ -964,6 +975,7 @@ pub fn run() {
             commands::medical_catalog::clear_medical_catalog_cache
         ])
         .setup(move |app| {
+            if test_mode_enabled() { resolve_app_data_dir(app.handle())?; }
             println!("[MedicalCatalog] Initializing medical catalog database...");
             match commands::medical_catalog::init_database(app.handle()) {
                 Ok(_) => println!("[MedicalCatalog] Database initialized successfully"),
@@ -995,7 +1007,7 @@ pub fn run() {
             // window.show() 会从 tauri.conf.json 重新护扣 (x, y) 默认值，造成 set_position
             // 在 show 之后被覆盖。后面需要拿这个变量所记录的位置重新下发一次。
             let mut desired_pos: Option<(i32, i32)> = None;
-            if let Ok(app_data_dir) = app.path().app_data_dir() {
+            if let Ok(app_data_dir) = resolve_app_data_dir(app.handle()) {
                 let settings_path = app_data_dir.join(".settings.dat");
                 if let Ok(content) = std::fs::read_to_string(&settings_path) {
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
@@ -1111,6 +1123,6 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

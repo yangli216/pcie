@@ -119,6 +119,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue';
+import { getTestModeConfig } from '@/testBridge/config';
 import { audioRecorder, getMicrophoneErrorMessage } from '@/services/audioRecorder';
 import { voiceTimingTracker } from '../model/voiceTimingTracker';
 import { saveVoiceRecording } from '@/services/voiceRecordingStorage';
@@ -417,11 +418,12 @@ const startRecording = async (continueExisting = false) => {
             duration.value = completedDurationSeconds + Math.floor((Date.now() - startTime.value) / 1000);
         }
     }, 1000);
-    drawVisualizer();
+    if (!getTestModeConfig()?.mockAudioCapture) drawVisualizer();
     console.timeEnd('[VoiceCapsule] startRecording');
     trackClick('voice_recording_start');
 
     // 后台初始化流式语音识别服务（不阻塞录音）
+    if (getTestModeConfig()?.mockAudioCapture) return;
     const service = new RealtimeSpeechService();
     speechService = service;
     service.start((text, _isFinal) => {
@@ -493,7 +495,10 @@ const handleStop = async () => {
       audio: blob,
       prefix: reviewedTranscriptPrefix,
       draft: currentSegmentTranscript,
-      finish: () => service ? service.finish() : Promise.reject(new Error('语音转写服务不可用')),
+      finish: () => {
+        if (getTestModeConfig()?.mockAudioCapture) return Promise.resolve('');
+        return service ? service.finish() : Promise.reject(new Error('语音转写服务不可用'));
+      },
     });
   } catch (err) {
     console.error("[VoiceCapsule] Failed to stop recording:", err);

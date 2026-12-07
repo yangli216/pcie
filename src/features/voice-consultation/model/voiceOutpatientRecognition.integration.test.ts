@@ -16,7 +16,6 @@ import templateHtml from '@/test/template-parsing/fixtures/his-internal-medicine
 import templateDefinition from '@/test/template-parsing/fixtures/his-internal-medicine-template.json?raw';
 import policyWire from '@/test/template-parsing/fixtures/outpatient-field-policy-wire.json';
 import { useVoiceIntentRecognition, type VoiceIntentProgress } from './useVoiceIntentRecognition';
-
 import missingWrapper from './__fixtures__/missing-event-wrapper.ndjson?raw';
 import { medicalDataService } from '@/services/medicalData';
 import { assessDiagnosisCatalogMatch } from '@/services/diagnosisCatalogMatch';
@@ -112,6 +111,40 @@ describe('first-pass voice recognition with a bound outpatient template', () => 
     expect(partials.some(value => value.readySections.includes('diagnoses'))).toBe(true);
     expect(chatStream).toHaveBeenCalledOnce(); expect(chat).not.toHaveBeenCalled();
   });
+  it.each(['咳嗽、感冒2天', '咳嗽2天', '咳嗽、感冒2天，今天来就诊，其他情况待询问'])('finishes the full template stream with sparse facts: %s', async transcript => {
+    const context = session();
+    context.template.targetFieldIds = ['主诉文本', '现病史文本', '持续时间', '时间单位', '痰声标志', '收缩压', '舒张压'];
+    const template = await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true);
+    const progress: VoiceIntentProgress[] = [];
+    vi.mocked(chatStream).mockImplementation(async (messages, onChunk) => {
+      expect(messages[1].content).toContain(transcript);
+      const events = [
+        ...template!.chapters.map(chapter => ({ event: 'template_chapter', data: {
+          chapterId: chapter.id,
+          fieldValues: Object.fromEntries(chapter.fields.filter(item => item.editable).map(({ field }) =>
+            [field.id, field.id === '主诉文本' ? transcript : null])),
+        } })),
+        { event: 'record_core', data: { chiefComplaint: transcript, historyOfPresentIllness: '' } },
+        { event: 'history_context', data: {} }, { event: 'diagnoses', data: [] },
+        { event: 'recommendation_plan', data: { mode: 'explicit_only', recommendNow: [], defer: [], skip: [] } },
+        { event: 'record_suggestions', data: [] }, { event: 'explicit_orders', data: [] },
+        { event: 'record_extra', data: {} }, { event: 'done', data: {} },
+      ];
+      const stream = events.map(event => JSON.stringify(event)).join('\n');
+      for (let offset = 0; offset < stream.length; offset += 7) onChunk(stream.slice(offset, offset + 7));
+    });
+    const result = await useVoiceIntentRecognition().processTranscript(transcript, {
+      outpatientTemplate: template, patientContext: { gender: '男性', ageText: '30岁' },
+      onProgress: partial => progress.push(partial),
+    });
+    expect(result?.generation?.status).toBe('complete');
+    expect(result?.chiefComplaint).toBe(transcript);
+    expect(progress.some(item => item.readySections.includes('record_core'))).toBe(true);
+    expect(progress.some(item => item.readySections.includes('recommendation_plan'))).toBe(true);
+    expect(chatStream).toHaveBeenCalledOnce();
+    expect(chat).not.toHaveBeenCalled();
+  });
+
   it('uses the saved rule in the ordinary voice stream and keeps the registration note as reference only', async () => {
     vi.mocked(snapshots.resolveOutpatientEmrTemplateSnapshot).mockRestore();
     vi.mocked(regional.regionalPost).mockResolvedValue(policyWire.configured);

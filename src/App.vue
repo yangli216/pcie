@@ -2,7 +2,8 @@
 import { computed, defineAsyncComponent, onMounted, onUnmounted, provide, ref, shallowRef, watch } from "vue";
 import { getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
 import { exit } from '@tauri-apps/plugin-process';
-import { load, Store } from '@tauri-apps/plugin-store';
+import { getSettingsStore } from './services/persistentStore';
+import { getTestModeConfig } from './testBridge/config';
 import ChatPanel from "./components/ChatPanel.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
 import ConsultationPage from "./components/ConsultationPage.vue";
@@ -45,6 +46,7 @@ import { useEventListeners } from "./composables/useEventListeners";
 import { useMinimizedSessions } from "./composables/useMinimizedSessions";
 import {
   getPatientContextAnchorId,
+  getPatientContextVisitId,
   getPatientContextName,
 } from "./utils/patientContext";
 import {
@@ -105,6 +107,9 @@ const isHovered = ref(false);
 const hoveredBtnIndex = ref(-1); // -1 means no button hovered
 const isWorking = ref(false);
 const currentView = ref<ViewType>('chat');
+const testMode = getTestModeConfig();
+const driverEnabled = testMode?.driverBridgeEnabled;
+const driverReady = ref(false);
 const currentPatient = ref<AppPatient | null>(null);
 const ringMenuRef = ref<HTMLElement | null>(null);
 const forceUpdateState = ref<ForceUpdateState>(getCurrentForceUpdateState());
@@ -268,7 +273,7 @@ async function openConsultationAssist(): Promise<void> {
   await openConsultation();
 }
 
-let store: Store | null = null;
+let store: AppStore | null = null;
 const resizeTimeoutRef = ref<ReturnType<typeof setTimeout> | null>(null);
 const storeRef = shallowRef<AppStore | null>(null);
 const transitioning = ref(false);
@@ -418,6 +423,7 @@ const {
   resumeCachedVoiceResult,
   hasCachedVoiceResult,
   handleVoiceStop,
+  retryVoiceGeneration,
   handleVoiceError,
   abandonVoiceCapture: abandonVoiceCaptureRaw,
   cancelVoiceResult: cancelVoiceResultRaw,
@@ -798,7 +804,7 @@ onMounted(async () => {
 
         // 初始化 store
         try {
-          store = await load('.settings.dat');
+          store = await getSettingsStore();
           storeRef.value = store;
         } catch (storeErr) {
           console.warn('[App] ⚠️ Failed to load store:', storeErr);
@@ -841,6 +847,7 @@ onMounted(async () => {
 
     // 注册所有事件监听
     await eventListeners.registerAllListeners();
+    if (driverEnabled) driverReady.value = true;
 
     // Initial monitor update
     updateCurrentMonitor();
@@ -904,8 +911,12 @@ const handleExitApp = async (e: MouseEvent) => {
   <template v-else>
   <a href="#main-content" class="skip-link">跳转到主要内容</a>
 
-  <div class="state-layer" id="main-content" tabindex="-1">
-    <Transition name="morph">
+  <div class="state-layer" id="main-content" tabindex="-1"
+       :data-flowbench-view="driverReady ? (isWorking ? currentView : 'floating-ball') : undefined"
+       :data-flowbench-visit="driverEnabled ? outpatientEmrRequest?.visitId || getPatientContextVisitId(currentPatient) : undefined"
+       :data-flowbench-consultation="driverEnabled ? outpatientEmrRequest?.visitId || getPatientContextAnchorId(currentPatient) : undefined"
+       :data-flowbench-request="driverEnabled ? outpatientEmrRequest?.requestId || voiceOutpatientEmrWorkflow.deferredWritebackRequestId.value : undefined">
+    <Transition name="morph" :css="!testMode?.enabled">
       <div v-show="!isWorking" class="ball-layer" :class="{ 'is-content-hidden': !contentVisible }" :style="containerStyle">
         <div 
           class="ball-container" 
@@ -985,7 +996,7 @@ const handleExitApp = async (e: MouseEvent) => {
         </div>
       </div>
     </Transition>
-    <Transition name="morph">
+    <Transition name="morph" :css="!testMode?.enabled">
       <div v-show="isWorking" class="assistant-layer" :style="containerStyle">
         <div 
           class="assistant-container" 
@@ -1105,6 +1116,7 @@ const handleExitApp = async (e: MouseEvent) => {
             :voice-outpatient-emr-context="voiceOutpatientEmrWorkflow.startContext.value"
             @close="handleUserCollapse"
             @cancel="cancelVoiceResult"
+            @retry-generation="retryVoiceGeneration"
           />
           <TreatmentPlanPage
             v-if="currentView === 'treatment-plan'"

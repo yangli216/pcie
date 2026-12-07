@@ -1,3 +1,5 @@
+import { AI_STREAM_IDLE_TIMEOUT_MS, checkRequestSignal, createRequestControl, RequestFailure } from '@shared/lib/requestControl';
+import { createChatSseDecoder } from './chatSseDecoder';
 import { getActiveUpdateChannel } from '../updateConfig';
 import {
   getCurrentClientVersion,
@@ -11,7 +13,6 @@ import {
   createRegionalRequestError,
   parseRegionalError,
   parseUnexpectedSseBody,
-  extractSseDataPayload,
 } from './errors';
 import { refreshDeviceRegistrationWithToken, registerDevice } from './registration';
 import { restoreCachedDeviceRegistration } from './registrationCache';
@@ -56,185 +57,103 @@ export async function createRegionalWebSocketUrl(path: string): Promise<string> 
   return url.toString();
 }
 
-export function createRegionalSSE(
+export async function createRegionalSSE(
   path: string,
   body: unknown,
   onChunk: (chunk: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { timeoutMs?: number; idleTimeoutMs?: number } = {},
 ): Promise<void> {
+  const control = createRequestControl({ signal, timeoutMs: options.timeoutMs });
+  const idleMs = options.idleTimeoutMs ?? AI_STREAM_IDLE_TIMEOUT_MS;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let requestId: string | undefined;
+  let phase = 'preparing';
+  const decoder = createChatSseDecoder(onChunk);
+  const resetIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => control.abort(new RequestFailure('timeout',
+      `AI 响应已等待 ${Math.round(idleMs / 1000)} 秒，请检查连接后重试`, phase)), idleMs);
+  };
   const run = async (allowAuthRetry: boolean, allowClockRetry: boolean): Promise<void> => {
+    checkRequestSignal(control.signal);
     const baseUrl = getRegionalBaseUrl();
     if (!baseUrl) throw new Error('区域化服务地址未配置');
-    const deviceCode = await getDeviceCode();
+    const deviceCode = await control.wait(getDeviceCode());
     let token = getDeviceToken();
-    if (!token) {
-      await restoreCachedDeviceRegistration(deviceCode);
-      token = getDeviceToken();
+    if (!token) { await control.wait(restoreCachedDeviceRegistration(deviceCode)); token = getDeviceToken(); }
+    if (!token) { await control.wait(registerDevice()); token = getDeviceToken(); }
+    const clientVersion = await control.wait(getCurrentClientVersion());
+    const updateChannel = getActiveUpdateChannel();
+    requestId = crypto.randomUUID();
+    const bodyStr = JSON.stringify(body);
+    const signatureHeaders = await control.wait(signRequest('POST', path, bodyStr));
+    checkRequestSignal(control.signal);
+    phase = 'headers';
+    resetIdle();
+    let response: Response;
+    try {
+      response = await control.wait(fetch(`${baseUrl}${path}`, {
+        method: 'POST', body: bodyStr, signal: control.signal,
+        headers: {
+          'Content-Type': 'application/json', 'X-Tenant-Id': getOrgCode(),
+          'X-Request-Id': requestId, 'X-Client-Version': clientVersion, 'X-Update-Channel': updateChannel,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}), ...signatureHeaders,
+        },
+      }));
+    } catch (error) {
+      checkRequestSignal(control.signal);
+      throw new RequestFailure('transport', '区域化流式服务暂时无法连接，请检查后台服务地址和网络后重试', phase);
     }
-    if (!token) {
-      await registerDevice();
-      token = getDeviceToken();
-    }
-
-    return new Promise(async (resolve, reject) => {
-      try {
-        const clientVersion = await getCurrentClientVersion();
-        const updateChannel = getActiveUpdateChannel();
-        const requestId = crypto.randomUUID();
-
-        const bodyStr = JSON.stringify(body);
-        const signatureHeaders = await signRequest('POST', path, bodyStr);
-
-        let res: Response;
-        try {
-          res = await fetch(`${baseUrl}${path}`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Tenant-Id': getOrgCode(),
-              'X-Request-Id': requestId,
-              'X-Client-Version': clientVersion,
-              'X-Update-Channel': updateChannel,
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-              ...signatureHeaders,
-            },
-            body: bodyStr,
-            signal,
-          });
-        } catch (error) {
-          reject(createRegionalRequestError(
-            { message: error instanceof Error ? error.message : String(error) },
-            '区域化流式服务暂时无法连接，请检查后台服务地址和网络后重试',
-            undefined,
-            requestId
-          ));
-          return;
-        }
-
-        if (!res.ok) {
-          const text = await res.text().catch(() => '');
-          const errorInfo = parseRegionalError(text, `区域化流式请求失败（${res.status}）`);
-          if (
-            res.status === 401
-            && errorInfo.code === 'SIG-401'
-            && allowClockRetry
-            && updateSignatureClockOffset(errorInfo.timestamp)
-          ) {
-            try {
-              await run(allowAuthRetry, false);
-              resolve();
-            } catch (retryError) {
-              reject(retryError);
-            }
-            return;
-          }
-          if (res.status === 401 && errorInfo.code === 'SIG-401' && allowAuthRetry && token) {
-            setRegionalInitialized(false);
-            await refreshDeviceRegistrationWithToken(token);
-            try {
-              await run(false, allowClockRetry);
-              resolve();
-            } catch (retryError) {
-              reject(retryError);
-            }
-            return;
-          }
-          if (res.status === 401 && allowAuthRetry) {
-            clearDeviceRegistration();
-            setRegionalInitialized(false);
-            await registerDevice();
-            try {
-              await run(false, allowClockRetry);
-              resolve();
-            } catch (retryError) {
-              reject(retryError);
-            }
-            return;
-          }
-          if (res.status === 426 || isUpdateRequiredCode(errorInfo.code)) {
-            notifyForceUpdateRequired({
-              channel: updateChannel,
-              currentVersion: clientVersion,
-              message: errorInfo.message,
-            });
-          }
-          reject(createRegionalRequestError(errorInfo, `区域化流式请求失败（${res.status}）`, res.status, requestId));
-          return;
-        }
-
-        const contentType = res.headers.get('content-type') || '';
-        if (!contentType.includes('text/event-stream')) {
-          const text = await res.text().catch(() => '');
-          reject(createRegionalRequestError(
-            { message: parseUnexpectedSseBody(text, '区域化服务返回了非流式响应') },
-            '区域化服务返回内容格式异常',
-            res.status,
-            requestId
-          ));
-          return;
-        }
-
-        const reader = res.body?.getReader();
-        if (!reader) {
-          reject(new Error('无法获取流式响应'));
-          return;
-        }
-
-        const decoder = new TextDecoder('utf-8');
-        let buffer = '';
-        let receivedDone = false;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) continue;
-            const dataStr = extractSseDataPayload(trimmed);
-            if (dataStr == null) continue;
-            if (dataStr === '[DONE]') {
-              receivedDone = true;
-              resolve();
-              return;
-            }
-            let content: string;
-            try {
-              const json = JSON.parse(dataStr);
-              const errorMessage = json?.error?.message || json?.message;
-              if (typeof errorMessage === 'string' && errorMessage.trim()) {
-                reject(createRegionalRequestError(
-                  { message: errorMessage.trim() },
-                  'AI 流式响应失败',
-                  res.status,
-                  requestId
-                ));
-                return;
-              }
-              content = json.choices?.[0]?.delta?.content || '';
-            } catch { continue; }
-            if (content) onChunk(content);
-          }
-        }
-        if (receivedDone) {
-          resolve();
-          return;
-        }
-        reject(createRegionalRequestError(
-          { message: parseUnexpectedSseBody(buffer, 'AI 服务响应已中断，请检查后台 AI 配置后重试') },
-          'AI 服务响应已中断，请检查后台 AI 配置后重试',
-          res.status,
-          requestId
-        ));
-      } catch (err) {
-        reject(err);
+    if (!response.ok) {
+      const text = await control.wait(response.text());
+      clearTimeout(idleTimer);
+      const info = parseRegionalError(text, `区域化流式请求失败（${response.status}）`);
+      if (response.status === 401 && info.code === 'SIG-401' && allowClockRetry && updateSignatureClockOffset(info.timestamp)) {
+        return run(allowAuthRetry, false);
       }
-    });
+      if (response.status === 401 && allowAuthRetry) {
+        setRegionalInitialized(false);
+        if (info.code === 'SIG-401' && token) await control.wait(refreshDeviceRegistrationWithToken(token));
+        else { clearDeviceRegistration(); await control.wait(registerDevice()); }
+        return run(false, allowClockRetry);
+      }
+      if (response.status === 426 || isUpdateRequiredCode(info.code)) {
+        notifyForceUpdateRequired({ channel: updateChannel, currentVersion: clientVersion, message: info.message });
+      }
+      throw createRegionalRequestError(info, `区域化流式请求失败（${response.status}）`, response.status, requestId);
+    }
+    if (!(response.headers.get('content-type') || '').includes('text/event-stream')) {
+      const text = await control.wait(response.text());
+      throw new RequestFailure('protocol', parseUnexpectedSseBody(text, '区域化服务返回了非流式响应'), 'headers');
+    }
+    reader = response.body?.getReader();
+    if (!reader) throw new RequestFailure('protocol', '无法获取流式响应', 'headers');
+    phase = 'stream';
+    const utf8 = new TextDecoder('utf-8');
+    while (!decoder.done) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try { chunk = await control.wait(reader.read()); } catch (error) {
+        checkRequestSignal(control.signal);
+        throw new RequestFailure('transport', 'AI 流式连接已中断，请检查连接后重试', phase);
+      }
+      if (chunk.done) { decoder.push(utf8.decode()); decoder.finish(); break; }
+      if (chunk.value.length) resetIdle();
+      decoder.push(utf8.decode(chunk.value, { stream: true }));
+    }
   };
-
-  return run(true, true);
+  try { await run(true, true); } catch (error) {
+    if (error instanceof RequestFailure) {
+      error.bodyDelivered = decoder.bodyDelivered;
+      error.requestId = requestId;
+    }
+    throw error;
+  } finally {
+    clearTimeout(idleTimer);
+    control.dispose();
+    // Never await cancellation: a broken transport must not hold its caller open.
+    if (reader) { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+    control.abort();
+  }
 }

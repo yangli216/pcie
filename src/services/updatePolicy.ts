@@ -1,3 +1,4 @@
+import { getTestModeConfig } from '@/testBridge/config';
 import { getVersion } from '@tauri-apps/api/app';
 import {
   getActiveUpdateChannel,
@@ -64,6 +65,7 @@ export async function getCurrentClientVersion(): Promise<string> {
 }
 
 export function notifyForceUpdateRequired(partial: Partial<ForceUpdateState> = {}): ForceUpdateState {
+  if (getTestModeConfig()?.enabled) return currentState;
   const channel = partial.channel || getActiveUpdateChannel();
   const inferredMinSupportedVersion = partial.minSupportedVersion
     || extractRequiredVersionFromMessage(partial.message)
@@ -122,6 +124,7 @@ export async function fetchUpdatePolicy(): Promise<UpdatePolicy | null> {
 export async function checkForceUpdateRequired(): Promise<ForceUpdateState> {
   const channel = getActiveUpdateChannel();
   const currentVersion = await getCurrentClientVersion();
+  if (getTestModeConfig()?.enabled) return { ...currentState, currentVersion, required: false };
 
   try {
     const policy = await fetchUpdatePolicy();

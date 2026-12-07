@@ -13,6 +13,7 @@ import {
 } from '@features/voice-consultation/model/voiceConsultationCache';
 import { buildPatientContext } from '@/utils/patientContext';
 import * as regionalClient from '@/services/regionalClient';
+import { submitConsultationUserLog } from '@/services/consultationUserLog';
 import { audioRecorder } from '@/services/audioRecorder';
 import { RealtimeSpeechService } from '@/services/aliyunSpeech';
 import { buildOutpatientRecord } from '@features/clinical-result/outpatientRecord';
@@ -211,6 +212,9 @@ async function mountResult(
     policyRevision?: number;
     decoded?: { templateHtml: string; templateDefinition: string };
     streaming?: Ref<boolean>;
+    failed?: Ref<boolean>;
+    onCancel?: () => void;
+    onRetryGeneration?: () => void;
     chapters?: Array<Pick<NonNullable<ClinicalResultInput['voiceTemplateDocument']>['chapters'][number], 'chapterId' | 'title' | 'fieldIds'>>;
     cachedChapterTexts?: Record<string, string>;
     record?: Partial<ReturnType<typeof buildOutpatientRecord>>;
@@ -262,9 +266,12 @@ async function mountResult(
   app = createApp(defineComponent({ setup: () => () => capturing.value
     ? h(VoiceCapsule, { onStop: () => { capturing.value = false; } })
     : h(VoiceConsultationNew, {
-      initialPatientData: patient, intentResult: factsReady.value ? (options.streaming?.value ? streamingIntent : intent) : null,
+      initialPatientData: patient, intentResult: factsReady.value ? (options.failed?.value
+        ? { ...intent, generation: { ...intent.generation!, status: 'error', message: '合成超时，已保留当前内容。' } }
+        : options.streaming?.value ? streamingIntent : intent) : null,
       intentSource: editorSnapshot || options.legacyCache || options.cachedChapterTexts ? 'cache' : 'llm', channel: 'voice',
       consultationRoundId: 'SYN-VOICE-TPL-ROUND', voiceOutpatientEmrContext: context, onClose: closed,
+      onCancel: options.onCancel, onRetryGeneration: options.onRetryGeneration,
     }) }));
   app.use(createPinia());
   app.provide('showToast', vi.fn());
@@ -357,6 +364,32 @@ async function feedback(requestId: string, consultationId = 'SYN-VOICE-TPL-VISIT
 }
 
 describe('voice result with an HIS outpatient template', () => {
+  it('allows abandonment while generating without waiting for user-log upload', async () => {
+    const onCancel = vi.fn();
+    await mountResult(templateContext(), ref(true), ref(false), [], undefined, '男', [], { streaming: ref(true), onCancel });
+    const cancel = container.querySelector<HTMLButtonElement>('.footer-cancel-btn')!;
+    expect(cancel.disabled).toBe(false);
+    vi.mocked(submitConsultationUserLog).mockImplementationOnce(() => new Promise(() => {}));
+    cancel.click(); await nextTick();
+    container.querySelector<HTMLButtonElement>('.confirm-btn.danger')!.click(); await nextTick();
+    expect(onCancel).toHaveBeenCalledOnce(); expect(host.received).toEqual([]);
+  });
+
+  it('preserves doctor edits on generation error, blocks writeback and offers an explicit retry', async () => {
+    const failed = ref(false); const retry = vi.fn();
+    await mountResult(templateContext(), ref(true), ref(false), [], undefined, '男', [], { failed, onRetryGeneration: retry });
+    await vi.waitFor(() => expect(field('主诉文本')?.textContent).toContain('咳嗽3天'));
+    await editField('主诉文本', '医生保留的修订');
+    const diagnosisCalls = host.diagnosis.mock.calls.length;
+    failed.value = true; await settle();
+    expect(recordText('主诉')).toBe('医生保留的修订');
+    expect(submit().disabled).toBe(true);
+    expect(host.diagnosis.mock.calls.length).toBe(diagnosisCalls);
+    const alert = container.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(alert.textContent).toContain('合成超时');
+    alert.querySelector<HTMLButtonElement>('button')!.click(); await nextTick();
+    expect(retry).toHaveBeenCalledOnce(); expect(host.received).toEqual([]);
+  });
   it('refreshes the saved split-field rule for a doctor supplement and submits the reviewed raw controls', async () => {
     const { templateHtml, templateDefinition, templateId, templateName } = policyWire.request;
     const context = { visitId: 'SYN-VOICE-TPL-VISIT', template: { templateId, templateName, templateHtml, templateDefinition,

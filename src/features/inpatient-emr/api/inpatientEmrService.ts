@@ -18,7 +18,10 @@ import {
   fillInpatientEmrTemplateHtml,
   formatInpatientEmrDateMinute,
   parseInpatientEmrTemplate,
+  writingTimeFormat,
 } from '../lib/inpatientEmrTemplate';
+import { formatDailyProgressOpening, isDailyProgressRecord, isProgressNarrativeField } from '../lib/inpatientEmrDailyProgress';
+import { prepareInpatientPrescriptionLayout } from '../lib/inpatientEmrPrescriptionLayout';
 import { readInpatientEmrFieldValues } from '../lib/inpatientEmrGenerationValues';
 export { readInpatientEmrFieldValues as parsePartialJson } from '../lib/inpatientEmrGenerationValues';
 import {
@@ -213,20 +216,6 @@ function buildTemperatureChartFromAiContext(
       raw: vitals.raw,
     },
   };
-}
-
-function mergeGeneratedValues(
-  fields: InpatientEmrTemplateField[],
-  context: InpatientEmrContext,
-  generatedValues: Record<string, string>,
-): Record<string, string> {
-  const defaults = buildDefaultFieldValues(fields, context);
-  return Object.fromEntries(fields.map((field) => [
-    field.id,
-    field.aiSuitable
-      ? generatedValues[field.id] ?? ''
-      : defaults[field.id] || '',
-  ]));
 }
 
 function buildGeneratedEmrText(
@@ -937,8 +926,29 @@ export async function generateInpatientEmrPreviewStream(
 
   // One signed streaming request owns this generation. A partial response is
   // never replayed or replaced with a non-streaming or local clinical draft.
-  const aiFieldKeys = template.fields.filter((field) => field.aiSuitable).map((field) => field.id);
+  const aiFields = template.fields.filter(field => field.aiSuitable);
+  // The AI switch controls editing and writeback. The document clock supplies
+  // the draft value even when a writing-time field has that switch enabled.
+  const modelValueIds = aiFields.filter(field => !writingTimeFormat(field)).map(field => field.id);
+  const narrativeFields = isDailyProgressRecord(documentContext.recordType) ? aiFields.filter(isProgressNarrativeField) : [];
+  const prescriptionLayout = narrativeFields.length ? prepareInpatientPrescriptionLayout(aiContext.orders) : undefined;
+  const hasProgressHeading = template.fields.some(field => ['date', 'datetime'].includes(writingTimeFormat(field) ?? ''));
+  const patientName = registration?.name?.trim();
   let accumulatedResponse = '';
+  function readDraftValues(): Record<string, string> {
+    const values = readInpatientEmrFieldValues(accumulatedResponse, modelValueIds);
+    for (const { id } of narrativeFields) {
+      if (!values[id]) continue;
+      const doctorEdit = doctorEdits?.[id];
+      const body = formatDailyProgressOpening(values[id], {
+        recordTime: hasProgressHeading ? documentContext.recordTime : undefined,
+        patientName,
+        doctorEdit,
+      });
+      values[id] = doctorEdit === undefined && prescriptionLayout ? prescriptionLayout(body) : body;
+    }
+    return values;
+  }
   let hasFirstToken = false;
   let requested = false;
   let callbackFailed = false;
@@ -949,7 +959,7 @@ export async function generateInpatientEmrPreviewStream(
   };
 
   try {
-    if (aiFieldKeys.length === 0) {
+    if (aiFields.length === 0) {
       throw new InpatientEmrTemplateConfigurationError('当前模板没有开启 AI 生成的字段，请先核对模板字段配置。');
     }
     report(onProgress, { key: 'generate', status: 'running', detail: '正在生成病历草稿' });
@@ -970,8 +980,8 @@ export async function generateInpatientEmrPreviewStream(
             firstChunkLength: chunk.length,
           });
         }
-        const partialValues = readInpatientEmrFieldValues(accumulatedResponse, aiFieldKeys);
-        const currentFieldValues = mergeGeneratedValues(template.fields, context, partialValues);
+        const partialValues = readDraftValues();
+        const currentFieldValues = { ...initialFieldValues, ...partialValues };
         publish(buildGenerationResult(
           request, context, template, currentFieldValues, currentFieldValues, trace,
           buildEvidenceSummary(context, template, { aiStatus: 'waiting', aiDetail: 'AI 正在生成草稿' }),
@@ -990,8 +1000,8 @@ export async function generateInpatientEmrPreviewStream(
       },
     );
 
-    const generatedValues = readInpatientEmrFieldValues(accumulatedResponse, aiFieldKeys);
-    const finalFieldValues = mergeGeneratedValues(template.fields, context, generatedValues);
+    const generatedValues = readDraftValues();
+    const finalFieldValues = { ...initialFieldValues, ...generatedValues };
     const detail = '已收到 AI 回复，请医生核对病历草稿';
     finishInpatientEmrTraceStage(trace, 'aiGenerate', 'success', detail, {
       responseLength: accumulatedResponse.length,
@@ -1009,9 +1019,9 @@ export async function generateInpatientEmrPreviewStream(
     // A consumer failure is not an upstream failure and must not trigger another
     // callback, another model request, or a fabricated successful result.
     if (callbackFailed) throw callbackError;
-    const partialValues = readInpatientEmrFieldValues(accumulatedResponse, aiFieldKeys);
-    const fieldValues = mergeGeneratedValues(template.fields, context, partialValues);
-    const receivedFields = aiFieldKeys.filter(key => fieldValues[key]).length;
+    const partialValues = readDraftValues();
+    const fieldValues = { ...initialFieldValues, ...partialValues };
+    const receivedFields = Object.values(partialValues).filter(Boolean).length;
     // Only display transport metadata. Upstream error bodies can contain clinical text.
     const remote = error as { status?: number; requestId?: string } | null;
     const status = remote?.status;

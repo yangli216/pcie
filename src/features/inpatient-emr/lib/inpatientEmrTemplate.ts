@@ -58,6 +58,33 @@ function getTemplateArticle(node: Element): string {
   return '';
 }
 
+function fieldName(node: Element, id: string): string {
+  return node.getAttribute('data-name') || node.getAttribute('title') || id;
+}
+
+const chineseWritingTime = /^(?:(?:日常病程|首次病程|病程|查房|入院|出院|病历|文书)?记录(?:操作|书写)?|病程(?:记录)?标题|(?:病历|文书)?书写|病历|文书)(?:日期时间|日期|时间)$/u;
+const englishWritingTime = /^(?:record|document|writing)(?:date|datetime|time)$/u;
+
+/** Match the document's own timestamp, never a date found in its clinical content. */
+export function writingTimeFormat(
+  field: Pick<InpatientEmrTemplateField, 'id' | 'name' | 'type' | 'defaultValue'>,
+): 'date' | 'time' | 'datetime' | undefined {
+  const label = [field.name, field.id]
+    .map(value => value.toLowerCase().replace(/[\s_-]+/gu, '').replace(/[：:]$/u, '').replace(/(?:字段|文本)$/u, '').replace(/^页眉/u, ''))
+    .find(value => chineseWritingTime.test(value) || englishWritingTime.test(value));
+  if (!label) return undefined;
+  const type = field.type.trim().toLowerCase();
+  if (type === 'time') return 'time';
+  // HIS can use a date picker to render both the calendar date and the clock.
+  if (type === 'date') {
+    const example = field.defaultValue ?? '';
+    if (/\d{1,2}[:：]\d{2}/u.test(example)) return 'datetime';
+    if (/\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}/u.test(example)) return 'date';
+  }
+  if (type === 'datetime' || type === 'datetime-local') return 'datetime';
+  return /(?:日期|date)$/u.test(label) ? 'date' : 'datetime';
+}
+
 interface InitialFieldSuggestion {
   aiSuitable: boolean | null;
   source: InpatientEmrFieldRule['source'];
@@ -156,7 +183,7 @@ export function parseInpatientEmrTemplate(htmlContent: string): InpatientEmrTemp
       const id = node.getAttribute('data-id') || '';
       if (!id || seen.has(id)) return [];
       seen.add(id);
-      const name = node.getAttribute('data-name') || node.getAttribute('title') || id;
+      const name = fieldName(node, id);
       const tagValue = node.querySelector('.tag-value');
       const rendered = (tagValue || node).textContent ?? undefined;
       const attributeDefault = node.getAttribute('data-default') ?? undefined;
@@ -219,6 +246,9 @@ export function buildEditableInpatientEmrPreviewHtml(
     const valueNode = node.querySelector('.tag-value') || node;
     if (Object.prototype.hasOwnProperty.call(values, id)) {
       valueNode.textContent = values[id] || '';
+    } else if (writingTimeFormat({ id, name: fieldName(node, id), type: node.getAttribute('data-type') || '' })) {
+      // While HIS data is loading the preview has no snapshot yet.
+      valueNode.textContent = '';
     }
 
     valueNode.setAttribute('data-inpatient-emr-field-id', id);
@@ -271,7 +301,7 @@ export function buildDefaultFieldValues(
     rawAdmission.ward,
   );
   const fieldIds = new Set(fields.map((field) => field.id));
-  const values: Record<string, string> = {};
+  const values: Record<string, string> = Object.create(null);
   const setIfPresent = (id: string, value: string): void => {
     if (fieldIds.has(id)) {
       values[id] = value;
@@ -283,13 +313,21 @@ export function buildDefaultFieldValues(
   setIfPresent('页眉科室名称', departmentName);
   setIfPresent('页眉床位号', registration?.bedNo || '');
   setIfPresent('页眉住院号', registration?.inpatientNo || registration?.admissionNo || '');
-  setIfPresent('病程记录操作时间', documentContext.recordTime || formatInpatientEmrDateMinute());
   setIfPresent('病程记录操作人员', doctorName);
   setIfPresent('病程记录操作名称文本', documentContext.recordType || '日常病程记录');
   setIfPresent('医师签名', doctorName);
 
   fields.forEach((field) => {
-    if (field.aiSuitable) {
+    const timeFormat = writingTimeFormat(field);
+    if (timeFormat && field.aiSuitable && context.doctorEdits && Object.prototype.hasOwnProperty.call(context.doctorEdits, field.id)) {
+      values[field.id] = context.doctorEdits[field.id];
+    } else if (timeFormat === 'date') {
+      values[field.id] = documentContext.recordDate;
+    } else if (timeFormat === 'time') {
+      values[field.id] = documentContext.recordTime.split(/\s+/u)[1]?.slice(0, 5) ?? '';
+    } else if (timeFormat === 'datetime') {
+      values[field.id] = documentContext.recordTime;
+    } else if (field.aiSuitable) {
       values[field.id] = '';
     } else if (values[field.id] == null) {
       values[field.id] = field.defaultValue || '';

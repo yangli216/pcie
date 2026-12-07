@@ -11,6 +11,10 @@ export const VOICE_INTENT_STREAM_ORDER = [
 
 export const VOICE_DIAGNOSIS_CATALOG_STANDARD = '国家医保 ICD-10 2.0';
 
+export const VOICE_TEMPLATE_JSON_BOUNDARY_RULE = '【逐行JSON完整性】每个NDJSON事件必须在本行完整闭合后再换行。'
+  + 'template_chapter 的 fieldValues、data、事件外层是三个对象，三个右花括号都不可省略；空章节同样使用完整的 {"event":"template_chapter","data":{"chapterId":"原章节ID","fieldValues":{}}}。'
+  + '输出前检查本行JSON语法，禁止把未闭合的上一行与下一个事件拼接。只检查结构，不补充临床事实。';
+
 const VOICE_DIAGNOSIS_CATALOG_RULE = `诊断标准目录=${VOICE_DIAGNOSIS_CATALOG_STANDARD}：`
   + '西医正式诊断、待鉴别方向和症状性工作诊断的名称与编码只能使用该版本；'
   + '不得混用 ICD-11、WHO 原版 ICD-10、其他国家临床修订版或机构自定义编码。'
@@ -58,5 +62,5 @@ export function applyVoiceIntentStreamProtocol(system: string, templateFieldRule
     + `只输出NDJSON，顺序=${templateFieldRules === undefined ? '' : 'template_chapter*>'}${VOICE_INTENT_STREAM_ORDER.join('>')}；本段顺序优先于旧说明。`
     + '基于完整输入判断后逐段发送，不省略分区；AI候选不是已核实诊断或治疗依据。'
     + VOICE_DIAGNOSIS_CATALOG_RULE
-    + (templateFieldRules === undefined ? '' : templateChapterInstructions(templateFieldRules));
+    + (templateFieldRules === undefined ? '' : templateChapterInstructions(templateFieldRules) + '\n' + VOICE_TEMPLATE_JSON_BOUNDARY_RULE);
 }

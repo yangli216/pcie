@@ -317,6 +317,8 @@ api/phis.aiInpatientEmrContextService/buildContext
 
 医嘱条目建议字段：`orderId`、`groupId`、`name`、`fullText`、`displayText`、`orderType`、`status`、`startTime`、`stopTime`、`dose`、`frequency`、`route`、`quantity`、`unit`。
 
+同一张中药方可用共同的 `groupId` 标明归属，每味沿用各自的药名、剂量和单位；煎药处置另列。桌面端将有明确分组和草药类型的明细按原顺序组织为可引用的整方文字，原始上下文同时送入模型。正文列方时应核对到最后一味。来源仅提供摘要或未给出剂数、服法时，按实际提供的内容书写。
+
 医嘱文本推荐规则：
 
 - `name`：基础项目名或药品名，尽量不包含剂量、用法、频次，例如 `安博维`。
@@ -459,7 +461,7 @@ api/phis.aiInpatientEmrContextService/buildContext
 
 1. `fieldValues` 只包含当前模板中标记为适合 AI 生成的 `data-id`。
 2. 如果医生在预览中编辑过字段，以编辑后的内容为准。
-3. 不返回 `htmlContent`，HIS 应按当前编辑器模板自行用 `data-id` 定位并回填。
+3. 不返回 `htmlContent`，HIS 应按当前编辑器模板自行用 `data-id` 定位并回填。 `fieldValues` 的字符串可包含真实换行。普通 HTML 文本节点可用 `textContent` 写入并设置 `white-space: pre-wrap`；富文本或画布编辑器须按本身的段落或换行接口导入文本，在保存重开及打印时保留段落。
 4. HIS 回填完成后建议调用 `POST /api/consultation/reference-feedback` 通知结果，桌面端收到成功回执后会收起回小球。
 
 ---

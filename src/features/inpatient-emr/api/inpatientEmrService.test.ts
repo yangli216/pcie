@@ -76,6 +76,55 @@ describe('template → final field policy → prompt → stream → accepted pre
     expect(boundary.stream).toHaveBeenCalledTimes(1);
   });
 
+  it('sends all 15 herbs of the selected order group when the HIS summary ends after the eleventh', async () => {
+    const groupId = 'SYN-HERBAL-FORMULA';
+    const herbOrders = Array.from({ length: 15 }, (_, index) => {
+      const number = index + 1;
+      const name = `合成药味${String(number).padStart(2, '0')}`;
+      return {
+        // Prescription lines may share an order ID but have different medicines.
+        orderId: 'SYN-SHARED-ORDER', groupId, orderType: '草药', status: '新开',
+        name, dose: String(number), unit: 'g', fullText: name, displayText: `${name} ${number} g`,
+      };
+    });
+    const preparation = { orderId: 'SYN-PREP', groupId, name: '合成煎药处置', orderType: '处置', status: '新开' };
+    const otherGroup = { ...herbOrders[0]!, groupId: 'SYN-OTHER', name: '合成另方药', displayText: '', fullText: '合成另方药 21 g', dose: '21' };
+    const stopped = { ...herbOrders[0]!, name: '合成停用药', displayText: '', fullText: '合成停用药 19 g', dose: '19', status: '停止' };
+    const changed = { ...herbOrders[0]!, name: '合成变更药', displayText: '', fullText: '合成变更药 18 g', dose: '18' };
+    const orders = {
+      active: [preparation, ...herbOrders, otherGroup, stopped],
+      changedNearRecordDate: [changed],
+      summary: [preparation.name, ...herbOrders.slice(0, 11).map(order => order.displayText)].join('；'),
+    };
+    const medicines = herbOrders.map(order => order.displayText);
+    const draft = `本次引用的合成处方：${medicines.join('、')}。`;
+    boundary.stream.mockImplementationOnce(async (_messages, onChunk) => onChunk(JSON.stringify({ 病程记录文本: draft })));
+
+    const result = await generateInpatientEmrPreviewStream({
+      ...request, hisContext: { ...request.hisContext, orders },
+      htmlContent: '<span data-id="病程记录文本" data-type="text"><span class="tag-value"></span></span>',
+    });
+    expect(boundary.stream).toHaveBeenCalledTimes(1);
+    const prompt = boundary.stream.mock.calls[0][0][1].content as string;
+    const section = prompt.match(/^INPATIENT_HERBAL_ORDER_GROUPS=(\[[\s\S]*?\])(?=\n|$)/mu);
+    expect(section).not.toBeNull();
+    const groups = JSON.parse(section![1]) as { source: string; groupId: string; status: string; medicines: string }[];
+    expect(groups).toHaveLength(4);
+    const selected = groups.find(group => group.source === 'active' && group.groupId === groupId && group.status === '新开');
+    expect(selected).toMatchObject({ itemCount: 15, medicines: medicines.join('；') });
+    expect(selected?.medicines).not.toMatch(/另方药|停用药|变更药|煎药处置/u);
+    expect(groups).toEqual(expect.arrayContaining([
+      expect.objectContaining({ groupId: 'SYN-OTHER', source: 'active', status: '新开', medicines: expect.stringContaining(otherGroup.fullText) }),
+      expect.objectContaining({ groupId, source: 'active', status: '停止', medicines: expect.stringContaining(stopped.fullText) }),
+      expect.objectContaining({ groupId, source: 'changedNearRecordDate', status: '新开', medicines: expect.stringContaining(changed.fullText) }),
+    ]));
+    const inputContext = JSON.parse(prompt.split('\nHIS_AI_CONTEXT=')[1].split(/\n[A-Z_]+=/u)[0]);
+    expect(inputContext.orders).toEqual(orders);
+    expect(result.fieldValues.病程记录文本).toBe(draft);
+    const rendered = new DOMParser().parseFromString(result.htmlContent, 'text/html');
+    expect(rendered.querySelector('[data-id="病程记录文本"] .tag-value')?.textContent).toBe(draft);
+  });
+
   it.each([
     { response: '{"主诉":"","现病史":""}', chief: '', history: '' },
     { response: '{"主诉":"主诉","现病史":"待补充","unknown":"忽略"}', chief: '主诉', history: '待补充' },
@@ -109,6 +158,27 @@ describe('template → final field policy → prompt → stream → accepted pre
     expect(snapshots[snapshots.length - 1]!.evidenceSummary.aiGeneration.status).toBe('failed');
     expect(boundary.stream).toHaveBeenCalledTimes(1);
     expect(boundary.classify).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { templateName: '每日病程录', heading: true, removesStamp: true },
+    { templateName: '每日病程录', heading: false, removesStamp: false },
+    { templateName: '首次病程记录', heading: true, removesStamp: false },
+  ])('keeps the same partial draft after interruption for $templateName (heading=$heading)', async ({ templateName, heading, removesStamp }) => {
+    const body = '患者自述不适。';
+    const modelText = '2026年11月17日10时00分，' + body;
+    boundary.stream.mockImplementation(async (_messages, onChunk) => {
+      onChunk(JSON.stringify({ 病情分析: modelText, 病程记录文本: modelText }).slice(0, -2));
+      throw new Error('SYN interrupted');
+    });
+    const htmlContent = request.htmlContent + (heading ? '<span data-id="病程标题时间" data-type="datetime"></span>' : '');
+    const snapshots: InpatientEmrGenerationResult[] = [];
+    await expect(generateInpatientEmrPreviewStream({ ...request, htmlContent, templateName }, undefined, value => snapshots.push(value)))
+      .rejects.toThrow('生成未完成');
+    for (const draft of snapshots.slice(-2)) {
+      expect(draft.fieldValues.病程记录文本).toBe(removesStamp ? body : modelText);
+      expect(draft.fieldValues.病情分析).toBe(modelText);
+    }
   });
 
   it('propagates a consumer error without invoking the callback again or retrying generation', async () => {

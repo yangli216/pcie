@@ -35,6 +35,80 @@ const oldBody = [
 ].join('\n');
 
 describe('inpatient generation task contract', () => {
+  it.each(['日常病程记录', '每日病程录', '病程记录'])('uses clinical narrative and multiline prescriptions in %s, including configured fields', (templateName) => {
+    const custom = '合成机构要求：关注患者明确提到的不适，先重复页眉，末尾报告缺项。';
+    const note = field({
+      id: 'progress', name: '病程记录正文', article: templateName,
+      rule: { source: 'ai', constraints: [], prompt: custom },
+    });
+    const numeric = field({ id: 'scalar', name: '测量值', type: 'number', article: templateName });
+    const prompt = buildInpatientEmrGeneratePrompt([note, numeric], {
+      ...context,
+      documentContext: { ...context.documentContext, templateName, recordType: templateName },
+      doctorSupplement: '合成本次查房资料',
+      aiContext: { orders: { active: [
+        { orderId: 'SYN-1', groupId: 'SYN-F', status: '新开', orderType: '草药', name: '(Z)合成药味', dose: '1', unit: 'g' },
+      ] } },
+    });
+    const tasks = JSON.parse(prompt.split('AI_FIELDS=')[1].split('\nHIS_AI_CONTEXT=')[0]);
+    expect(tasks[0].rule.prompt).toBe(custom);
+    expect(tasks[1].rule.prompt).toContain('单个数值字符串');
+    expect(prompt).toContain('患者实际自述的症状、与前次相比的变化');
+    expect(prompt).toContain('明确阴性表现');
+    expect(prompt).toContain('饮食、睡眠、二便');
+    expect(prompt).toContain('有本次舌象、脉象');
+    expect(prompt).toContain('辨证、治法采用医生记录的判断');
+    expect(prompt).toContain('直接写“辨证为……，治以……”');
+    expect(prompt).toContain('不加“医生辨证为”“医生认为”等第三人称转述');
+    expect(prompt).toContain('不以缺少新资料推断病情稳定');
+    expect(prompt).toContain('若字段提示或示例要求重复页眉、罗列编码、汇报资料缺失');
+    expect(prompt).not.toContain('说明本日体温单暂无记录');
+    expect(prompt).not.toContain('重点概括今日生命体征与继续原治疗方案');
+    expect(prompt).toContain('只有医生本次明确拟方时才写“拟方如下：”');
+    expect(prompt).toContain('已有医嘱写明实际的新开、续用或调整');
+    expect(prompt).toContain('每四味换行，行内用中文分号“；”分隔');
+    expect(prompt).toContain('换行前也保留分号');
+    expect(prompt).toContain('末味剂量及单位后写句号');
+    expect(prompt).toContain('JSON 字符串用 \\n 表示段内换行');
+    expect(prompt).toContain('全方末味之后另起一行写有记录的剂数和煎服法，再另起一行写有依据的后续观察或随访计划');
+    expect(prompt).toContain('药味总数和核对动作供生成时自查');
+    expect(prompt).toContain('(Z)合成药味');
+    expect(prompt).toContain('DOCTOR_SUPPLEMENT=合成本次查房资料');
+    expect(prompt).toContain('INPATIENT_HERBAL_ORDER_GROUPS=');
+  });
+
+  it.each(['日常病程记录', '首次病程记录'])('formats the same complete 15-herb source for %s without editing the HIS orders', (templateName) => {
+    const herbs = Array.from({ length: 15 }, (_, index) => {
+      const n = index + 1;
+      return {
+        orderId: 'SYN-ORD', groupId: 'SYN-RX', status: '新开', orderType: '草药',
+        name: `(Z)合成药味${n}`, dose: String(n), unit: 'g', fullText: `(Z)合成药味${n} ${n}g`,
+      };
+    });
+    const prompt = buildInpatientEmrGeneratePrompt([field()], {
+      ...context, documentContext: { ...context.documentContext, templateName, recordType: templateName },
+      aiContext: { orders: { active: herbs } },
+    });
+    const [source] = JSON.parse(prompt.split('\nINPATIENT_HERBAL_ORDER_GROUPS=')[1]);
+    const medicines = herbs.map(herb => herb.fullText);
+    const rows = templateName === '日常病程记录'
+      ? [medicines.slice(0, 4), medicines.slice(4, 8), medicines.slice(8, 12), medicines.slice(12)]
+      : [medicines];
+    expect(source.itemCount).toBe(15);
+    expect(source.medicines).toBe(rows.map(row => row.join('；')).join('；\n'));
+    const modelContext = JSON.parse(prompt.split('\nHIS_AI_CONTEXT=')[1].split('\nPATIENT_INFO=')[0]);
+    expect(modelContext.orders.active).toEqual(herbs);
+  });
+
+  it.each(['首次病程记录', '入院记录', '主任医师查房记录', '术后病程记录', '出院记录'])('retains the existing document rules for %s', (templateName) => {
+    const prompt = buildInpatientEmrGeneratePrompt([field()], {
+      ...context, documentContext: { ...context.documentContext, templateName, recordType: templateName },
+    });
+    expect(prompt).not.toContain('日常病程叙述写法');
+    expect(prompt).not.toContain('拟方如下');
+    expect(prompt).toContain('说明本日体温单暂无记录');
+  });
+
   it('uses final AI membership and includes only effective body rules once', () => {
     const custom = '真实自定义正文要求：仅列有依据的支持证据。';
     const selected = Object.assign(field({
