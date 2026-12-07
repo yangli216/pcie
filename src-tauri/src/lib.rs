@@ -8,6 +8,12 @@ use tauri_plugin_updater::UpdaterExt;
 #[cfg(target_os = "macos")]
 use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
 
+// Tauri links its Common Controls v6 manifest to binaries. The lib test harness
+// is a separate executable and needs the same generated resource.
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[link(name = "resource", kind = "dylib")]
+extern "C" {}
+
 mod http_server;
 mod test_mode;
 mod test_driver;

@@ -27,6 +27,8 @@ yarn release:test 1.4.4
 3. 工作流先执行类型检查、单元测试、前端构建和 `cargo check --locked`，再生成签名的 Windows x64 MSI 测试包；普通桌面依赖由仓库内 `src-tauri/Cargo.lock` 固定，CI 不得重新解析或隐式刷新。上传前会检查目标目录中确实存在安装包，只有来源清单时必须失败。
 4. 从该次工作流的 Artifacts 下载测试包；这些文件不会出现在 GitHub Releases，也不会被客户端自动更新发现。
 
+Windows MSVC 的 Rust 单元测试程序需链接 Tauri 生成的应用清单，才能在运行自启动和鼠标坐标测试时加载 Common Controls v6。
+
 `regional_base_url` 仅在本次工作流的前端质量检查与 Windows 打包步骤中，通过环境变量 `VITE_REGIONAL_BASE_URL` 注入，不修改仓库全局变量。包内地址是首次使用的默认值：客户端运行时优先读取本机 `localStorage.REGIONAL_BASE_URL`，仅在尚无已保存地址时初始化为构建默认值，覆盖安装不会替换用户已有配置。需要切换后台时，在设置的通用页保存新的 PCIE Server 地址。
 
 测试包采用候选正式版本号，因此安装过候选包的测试机器不会把后续同版本正式包识别成更高版本。正式 updater 冒烟应另用仍停留在历史正式版本的环境执行。
