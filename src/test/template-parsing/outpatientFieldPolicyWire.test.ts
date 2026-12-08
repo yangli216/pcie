@@ -37,7 +37,7 @@ function setup() {
 beforeEach(() => { boundary.post.mockReset(); });
 
 describe('saved outpatient field rules on the device wire', () => {
-  it('queries on every voice start and registers a new server snapshot after physical deletion', async () => {
+  it('reads the template on each voice start and clears the prepared configuration after manual deletion', async () => {
     const { templateId, templateName, templateHtml, templateDefinition } = wire.request;
     const payload = { idPi: 'SYN-PATIENT', idVis: 'SYN-VISIT', outpatientEmr: {
       templateId, templateName, templateHtml, templateDefinition,
@@ -48,23 +48,15 @@ describe('saved outpatient field rules on the device wire', () => {
       currentPatient: ref(buildPatientContext({ payload })),
     }))!;
     boundary.post.mockResolvedValueOnce(wire.configured)
-      .mockResolvedValueOnce(wire.afterDelete).mockResolvedValueOnce(wire.recreated)
-      .mockResolvedValueOnce(wire.recreatedResolution);
+      .mockRejectedValue(new Error(wire.afterDelete.code));
     try {
       await expect(workflow.prepareFromStartVoice(payload)).resolves.toBe(true);
-      const previous = getPreparedVoiceOutpatientTemplate(workflow.startContext.value!)!;
-      expect(previous.template.snapshotId).toBe(wire.configured.id);
+      expect(getPreparedVoiceOutpatientTemplate(workflow.startContext.value!)?.template.snapshotId).toBe(wire.configured.id);
       await expect(workflow.refreshTemplate()).resolves.toBe(true);
-      const recreated = getPreparedVoiceOutpatientTemplate(workflow.startContext.value!)!;
-      expect(recreated.template.snapshotId).toBe(wire.recreated.id);
-      expect(recreated.template.fieldPolicy?.revision).toBe(0);
-      expect(recreated.template.fieldPolicy?.templateState).toBe('enabled');
+      expect(getPreparedVoiceOutpatientTemplate(workflow.startContext.value!)).toBeUndefined();
       await expect(workflow.prepareFromStartVoice(payload)).resolves.toBe(true);
-      expect(boundary.post.mock.calls.map(([path]) => path)).toEqual([resolvePath, resolvePath, registerPath, resolvePath]);
-      const registration = boundary.post.mock.calls[2][1];
-      expect(registration.parseResult.fields).toEqual(wire.request.parseResult.fields);
-      expect(registration).not.toHaveProperty('visitId');
-      expect(registration).not.toHaveProperty('recordContext');
+      expect(getPreparedVoiceOutpatientTemplate(workflow.startContext.value!)).toBeUndefined();
+      expect(boundary.post.mock.calls.map(([path]) => path)).toEqual([resolvePath, resolvePath, resolvePath]);
     } finally { scope.stop(); }
   });
 

@@ -20,6 +20,16 @@ export interface VoiceOutpatientEmrReviewSnapshot extends VoiceOutpatientEmrTemp
   fieldEdits: Record<string, string>;
 }
 
+/** Model output before the current request's structured values and doctor edits are applied. */
+export interface CompletedOutpatientEmrGeneration {
+  request: OutpatientEmrAnalysisRequest;
+  templateHash: string;
+  snapshotId: string;
+  policyRevision: number;
+  ruleSetVersion: string;
+  fieldValues: Record<string, string | null>;
+}
+
 // Bounded to one exact request. Keep this module free of browser/service imports
 // so the session workflow can invalidate a collapsed draft without loading AI I/O.
 export const voiceOutpatientEmrDraftCache: {
@@ -28,6 +38,8 @@ export const voiceOutpatientEmrDraftCache: {
     values: Record<string, string>;
     fields: OutpatientEmrTemplateField[];
     reviewedSections: ReviewedVoiceSections;
+    generation?: CompletedOutpatientEmrGeneration;
+    initialDraftKey: string;
   } | null;
   epoch: number;
 } = { draft: null, epoch: 0 };

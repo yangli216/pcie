@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import html from '@/test/template-parsing/fixtures/his-internal-medicine-template.html?raw';
 import definition from '@/test/template-parsing/fixtures/his-internal-medicine-template.json?raw';
 import { parseOutpatientEmrTemplate, restoreOutpatientEmrTemplateFromSnapshot } from './outpatientEmrTemplate';
+import { describeOutpatientTemplateReferences } from './voiceOutpatientEmrRecognition';
+import { buildOutpatientEmrPromptMessages } from './outpatientEmrPromptGenerator';
 import {
   buildOutpatientEmrDocument, describeOutpatientEmrNarrative, isVoiceOutpatientEmrFieldPlaceholder,
   outpatientEmrAdviceTextControl, outpatientEmrChapterTextField, outpatientEmrPrecautionsControlValue,
@@ -177,6 +179,29 @@ describe('outpatient clinical narrative', () => {
 
 
 describe('the rendered HIS chapter document', () => {
+  it('includes visible clinical sources from a new read-only chapter when a registered template is reused', () => {
+    const source = '<section data-id="custom" data-article="观察"><span data-id="note" data-type="text" data-readonly="false"></span></section>'
+      + '<section data-id="labs" data-article="检验结果"><span data-id="result" data-name="检验值" data-type="text" data-readonly="true">合成渲染值</span>'
+      + '<span data-id="hidden-result" data-type="text" hidden>合成隐藏值</span></section>';
+    const currentDefinition = JSON.stringify([{ ID: 'labs', eles: [{ ID: 'result', TEXT: '合成定义值' }] }]);
+    const restored = restoreOutpatientEmrTemplateFromSnapshot(source, [customField('note', '观察')], ['note'], currentDefinition);
+    const messages = buildOutpatientEmrPromptMessages({
+      request: { templateId: 'synthetic', templateName: '合成模板', recordContext: {} },
+      fields: restored.targetFields,
+      templateReferenceChapters: describeOutpatientTemplateReferences(restored, currentDefinition, []),
+    });
+
+    const payload = JSON.parse(String(messages[1].content).split('\n')[1]);
+    expect(payload.templateReferenceChapters).toContainEqual(expect.objectContaining({
+      chapterId: 'labs', fields: [],
+      referenceSlots: [{ id: 'result', name: '检验值', readonly: true, htmlText: '合成渲染值', definitionValues: [{ text: '合成定义值' }] }],
+    }));
+    expect(messages[1].content).not.toContain('合成隐藏值');
+    expect(payload.template.fields).toMatchObject([{ id: 'note' }]);
+    expect(idsOf(restored.targetFields)).toEqual(['note']);
+    expect(buildOutpatientEmrDocument(restored).map(chapter => chapter.id)).toEqual(['custom']);
+  });
+
   it.each([
     ['主诉', '请输入主诉', 'chiefComplaint'],
     ['现病史', '请输入现病史', 'historyOfPresentIllness'],

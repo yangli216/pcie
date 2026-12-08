@@ -39,6 +39,7 @@
   },
   "adminResponse" : {
     "id" : "snapshot-history",
+    "baseline" : true,
     "idOrg" : "ORG001",
     "idRegion" : "REGION001",
     "idDevice" : "DEV001",
@@ -120,7 +121,7 @@
     "mappedFieldCount" : 1,
     "receivedAt" : 1787803200000,
     "createdAt" : 1795568400000,
-    "updatedAt" : 1795579297675
+    "updatedAt" : 1796722427067
   },
   "resolved" : {
     "schemaVersion" : "outpatient-emr-template-pair-resolution.v2",

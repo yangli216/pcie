@@ -203,76 +203,60 @@ describe('useOutpatientEmrAnalysis analysis sessions', () => {
     expect(analysis.targetFields.value.every(field => field.generationRule?.aiSuitable)).toBe(true);
   });
 
-  it('creates a new parse only when the same template ID has a changed content hash', async () => {
-    const cachedTemplate = parseOutpatientEmrTemplate(
-      defaultTemplateHtml,
-      defaultTemplateDefinition,
-      ['personalHistory', 'familyHistory'],
-    );
-    const resolveTemplateSnapshot = vi.fn().mockImplementation(async ({
-      templateId,
-      templateHash,
-    }: { templateId: string; templateHash: string }) => (
-      templateHash === 'hash-v1'
-        ? {
-            schemaVersion: 'outpatient-emr-template-pair-resolution.v2' as const,
-            cacheHit: true, fieldPolicy: syntheticFieldPolicy(cachedTemplate.fields),
-            id: 'snapshot-v1',
-            templateId,
-            templateHash,
-            parseResult: {
-              schemaVersion: 'outpatient-emr-template-pair.v1' as const,
-              fields: cachedTemplate.fields,
-            },
-            receivedAt: 1,
-          }
-        : {
-            schemaVersion: 'outpatient-emr-template-pair-resolution.v2' as const,
-            cacheHit: false, fieldPolicy: null,
-            id: null,
-            templateId,
-            templateHash,
-            parseResult: null,
-            receivedAt: null,
-          }
-    ));
-    const parseTemplate = vi.fn().mockImplementation(parseOutpatientEmrTemplate);
-    const persistTemplateSnapshot = vi.fn().mockImplementation(input => syntheticReceipt(input));
-    const analyzeFields = vi.fn().mockResolvedValue({
-      personalHistory: '模型个人史',
-      familyHistory: '模型家族史',
+  it.each([false, true])('applies the first registered field list and manual mapping to changed HIS values (race=%s)', async (race) => {
+    const first = parseOutpatientEmrTemplate(defaultTemplateHtml, defaultTemplateDefinition, ['personalHistory']);
+    const fields = [{ ...first.fields[0], mappingSource: 'manual-override' as const, recordField: 'chiefComplaint' as const }];
+    const fieldPolicy = syntheticFieldPolicy(fields);
+    fieldPolicy.fields[0].resolvedPrompt = '人工维护的书写要求';
+    const baseline = { id: 'snapshot-v1', templateId: 'TPL-001', templateHash: 'first-hash', receivedAt: 1,
+      fieldPolicy, parseResult: { schemaVersion: 'outpatient-emr-template-pair.v1', fields } };
+    const resolveTemplateSnapshot = vi.fn().mockResolvedValue(race
+      ? { cacheHit: false } : { cacheHit: true, ...baseline });
+    const persistTemplateSnapshot = vi.fn().mockResolvedValue({ ...baseline, deduplicated: true });
+    const analyzeFields = vi.fn().mockResolvedValue({ personalHistory: '本次病史' });
+    const analysis = useOutpatientEmrAnalysis({ resolveTemplateSnapshot, persistTemplateSnapshot, analyzeFields,
+      hashTemplate: vi.fn().mockResolvedValue('current-hash') });
+    const changed = createRequest({
+      templateHtml: defaultTemplateHtml.replace('个人史基线', '本次模板预置'),
+      templateDefinition: defaultTemplateDefinition.replace(/个人史基线/g, '本次模板预置'),
     });
-    const hashTemplate = vi.fn()
-      .mockResolvedValueOnce('hash-v1')
-      .mockResolvedValueOnce('hash-v2');
+    await expect(analysis.start(changed)).resolves.toBe(true);
+    expect(persistTemplateSnapshot).toHaveBeenCalledTimes(race ? 1 : 0);
+    expect(analysis.targetFields.value.map(f => f.id)).toEqual(['personalHistory']);
+    expect(analysis.targetFields.value[0]).toMatchObject({ baselineValue: '本次模板预置', recordField: 'chiefComplaint',
+      mappingSource: 'manual-override', generationRule: { resolvedPrompt: '人工维护的书写要求' } });
+    expect(analysis.template.value?.templateSourceNotes).toEqual(expect.arrayContaining([expect.objectContaining({ fieldId: 'familyHistory' })]));
+    expect(analyzeFields).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the current dictionary and readonly limits when reusing a registered template ID', async () => {
+    const buildSource = (readonly: boolean, option: string) => ({
+      templateHtml: '<section data-id="history" data-article="既往史" data-name="既往史">'
+        + '<span data-id="flag" data-type="select" data-name="合成病史标志" data-readonly="false"></span>'
+        + '<span data-id="detail" data-type="text" data-name="合成病史补充" data-readonly="' + readonly + '"></span></section>',
+      templateDefinition: JSON.stringify([{ ID: 'history', NAME: '既往史', ARTICLE: '既往史', eles: [
+        { ID: 'flag', NAME: '合成病史标志', TYPE: 'select', READONLY: false, TEXT: '', VALUE: '', BINDINGDATA: [{ TEXT: option, VALUE: 'code' }] },
+        { ID: 'detail', NAME: '合成病史补充', TYPE: 'text', READONLY: readonly, TEXT: '', VALUE: '' },
+      ] }]),
+    });
+    const ids = ['flag', 'detail'];
+    const first = buildSource(false, '否认');
+    const { fields } = parseOutpatientEmrTemplate(first.templateHtml, first.templateDefinition, ids);
+    const fieldPolicy = syntheticFieldPolicy(fields);
+    fieldPolicy.fields.find(field => field.fieldId === 'flag')!.unmentionedDefault = '否认';
+    const persistTemplateSnapshot = vi.fn();
     const analysis = useOutpatientEmrAnalysis({
-      resolveTemplateSnapshot,
-      persistTemplateSnapshot,
-      parseTemplate,
-      analyzeFields,
-      hashTemplate,
+      resolveTemplateSnapshot: vi.fn().mockResolvedValue({ cacheHit: true, id: 'registered',
+        templateHash: 'old-hash', fieldPolicy, parseResult: { fields } }),
+      hashTemplate: vi.fn().mockResolvedValue('current-hash'), persistTemplateSnapshot,
+      analyzeFields: vi.fn().mockResolvedValue({ flag: null, detail: '不应采纳' }),
     });
-
-    await expect(analysis.start(createRequest())).resolves.toBe(true);
-    await expect(analysis.start(createRequest({
-      requestId: 'REQ-002',
-      templateHtml: `${defaultTemplateHtml}\n`,
-    }))).resolves.toBe(true);
-
-    expect(resolveTemplateSnapshot).toHaveBeenNthCalledWith(1, {
-      templateId: 'TPL-001',
-      templateHash: 'hash-v1',
-    });
-    expect(resolveTemplateSnapshot).toHaveBeenNthCalledWith(2, {
-      templateId: 'TPL-001',
-      templateHash: 'hash-v2',
-    });
-    expect(parseTemplate).toHaveBeenCalledOnce();
-    expect(persistTemplateSnapshot).toHaveBeenCalledOnce();
-    expect(persistTemplateSnapshot).toHaveBeenCalledWith(expect.objectContaining({
-      templateHash: 'hash-v2',
-    }));
-    expect(analyzeFields).toHaveBeenCalledTimes(2);
+    await expect(analysis.start(createRequest({ ...buildSource(true, '待核实'), targetFieldIds: ids }))).resolves.toBe(true);
+    expect(analysis.targetFields.value.map(field => field.id)).toEqual(['flag']);
+    expect(analysis.targetFields.value[0]).toMatchObject({ dictionaryItems: [{ value: 'code', text: '待核实' }],
+      generationRule: { unmentionedDefault: null } });
+    expect(analysis.fieldValues.value.flag).toBe('');
+    expect(persistTemplateSnapshot).not.toHaveBeenCalled();
   });
 
   it('does not parse or call the model when historical lookup fails', async () => {

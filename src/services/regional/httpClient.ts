@@ -47,7 +47,7 @@ async function refreshRegisteredDevice(deviceTokenProof: string): Promise<void> 
 }
 
 function resolveRegionalRequestTimeout(path: string): number {
-  if (path.startsWith('/v1/ai/chat')) {
+  if (path.startsWith('/v1/ai/chat') || path === '/v1/client/outpatient-emr/templates/snapshots') {
     return REGIONAL_AI_TIMEOUT_MS;
   }
   if (path.startsWith('/v1/ai/speech')) {

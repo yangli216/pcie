@@ -150,6 +150,7 @@ describe('outpatientEmrTemplateSnapshotService', () => {
     })).toEqual({
       schemaVersion: 'outpatient-emr-template-pair-resolve.v2',
       supportsFieldVisibility: true,
+      supportsTemplateIdReuse: true,
       templateId: request.templateId,
       templateHash,
     });
@@ -158,6 +159,7 @@ describe('outpatientEmrTemplateSnapshotService', () => {
       {
         schemaVersion: 'outpatient-emr-template-pair-resolve.v2',
         supportsFieldVisibility: true,
+        supportsTemplateIdReuse: true,
         templateId: request.templateId,
         templateHash,
       },
@@ -222,6 +224,21 @@ describe('outpatientEmrTemplateSnapshotService', () => {
     });
     const resolved = await resolveOutpatientEmrTemplateSnapshot({ templateId: request.templateId, templateHash });
     expect(resolved.parseResult?.fields).toEqual([valid]);
+  });
+
+  it('accepts a different registered hash only on a hit or deduplicated receipt', async () => {
+    const templateHash = 'c'.repeat(64);
+    const input = { request, template, templateHash };
+    const baseline = { ...syntheticReceipt(input), templateHash: 'b'.repeat(64) };
+    regionalMocks.post.mockResolvedValueOnce({ ...baseline, deduplicated: true });
+    await expect(persistOutpatientEmrTemplateSnapshot(input)).resolves.toMatchObject({ templateHash: baseline.templateHash });
+    regionalMocks.post.mockResolvedValueOnce(baseline);
+    await expect(persistOutpatientEmrTemplateSnapshot(input)).rejects.toThrow('hash');
+    regionalMocks.post.mockResolvedValueOnce({ schemaVersion: 'outpatient-emr-template-pair-resolution.v2', cacheHit: true,
+      fieldPolicy: baseline.fieldPolicy, id: baseline.id, templateId: request.templateId,
+      templateHash: baseline.templateHash, parseResult: baseline.parseResult, receivedAt: 1 });
+    await expect(resolveOutpatientEmrTemplateSnapshot({ templateId: request.templateId, templateHash }))
+      .resolves.toMatchObject({ templateHash: baseline.templateHash });
   });
 
   it('never registers a manual-override mapping into the immutable automatic parse', () => {

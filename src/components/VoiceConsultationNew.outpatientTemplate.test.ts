@@ -391,6 +391,23 @@ function cachedLab(row: ReturnType<typeof catalogLab>): TreatmentRecommendation 
 }
 
 describe('voice result with an HIS outpatient template', () => {
+  it('reopens the same completed field generation and submits it without another model call', async () => {
+    const context = familyTemplateContext();
+    await mountResult(context, ref(true), ref(false), [], undefined, '男', [], { legacyCache: true, seedVoiceCache: true });
+    await vi.waitFor(() => expect(recordText('家族史')).toContain('遗传病史'));
+    expect(host.model).toHaveBeenCalledOnce();
+    app!.unmount();
+    app = undefined;
+    container.remove();
+
+    await mountResult(context, ref(true), ref(false), [], undefined, '男', [], { legacyCache: true, reopenFromCache: true });
+    await vi.waitFor(() => expect(recordText('家族史')).toContain('遗传病史'));
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0].fieldValues).toMatchObject({ 家族史说明: '遗传病史' });
+    expect(host.model).toHaveBeenCalledOnce();
+  });
+
   it('reopens cached labs against current service IDs and writes only the surviving order with fresh metadata', async () => {
     const context = templateContext();
     const removed = catalogLab('SYN-OLD', '合成旧检验');

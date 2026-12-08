@@ -21,6 +21,7 @@ import {
   normalizeOutpatientEmrModelValues,
 } from '../lib/outpatientEmrWriteback';
 import { prepareOutpatientEmrTemplate, type PreparedOutpatientEmrTemplate } from '../lib/prepareOutpatientEmrTemplate';
+import type { CompletedOutpatientEmrGeneration } from '../lib/voiceOutpatientEmrDraftCache';
 import { describeOutpatientEmrNarrative, outpatientEmrPrecautionsControlValue, outpatientEmrPrecautionsEndings, parseOutpatientEmrNarrative } from '../lib/outpatientEmrNarrative';
 import { describeOutpatientTemplateReferences, matchesVoiceOutpatientRecognitionTemplate } from '../lib/voiceOutpatientEmrRecognition';
 import { findInvalidOutpatientEmrDictionaryValue } from '../lib/outpatientEmrDictionary';
@@ -119,6 +120,7 @@ export function useOutpatientEmrAnalysis(
   const revisedDuringGeneration = new Set<string>();
   let runToken = 0;
   let activeAbortController: AbortController | null = null;
+  let completedGeneration: CompletedOutpatientEmrGeneration | undefined;
 
   const analyzeFields = dependencies.analyzeFields || analyzeOutpatientEmrFields;
   const normalizeTemplateSource = dependencies.normalizeTemplateSource || normalizeOutpatientEmrTemplateSource;
@@ -191,6 +193,7 @@ export function useOutpatientEmrAnalysis(
 
   function invalidateActiveRun(): number {
     runToken += 1;
+    completedGeneration = undefined;
     activeAbortController?.abort();
     activeAbortController = null;
     return runToken;
@@ -220,8 +223,11 @@ export function useOutpatientEmrAnalysis(
     nextRequest: OutpatientEmrAnalysisRequest,
     preserveDoctorEdits: boolean,
     initialDraft?: VoiceOutpatientEmrInitialDraft,
+    restoredGeneration?: CompletedOutpatientEmrGeneration,
   ): Promise<boolean> {
     const token = invalidateActiveRun();
+    // Keep the last completed round if this page closes during its fresh snapshot lookup.
+    completedGeneration = restoredGeneration;
     const abortController = new AbortController();
     activeAbortController = abortController;
     revisedDuringGeneration.clear();
@@ -248,7 +254,7 @@ export function useOutpatientEmrAnalysis(
         }
         templateHash.value = hash;
       }
-      let prepared = initialDraft ? dependencies.getPreparedVoiceTemplate?.(nextRequest) : undefined;
+      let prepared = initialDraft && !restoredGeneration ? dependencies.getPreparedVoiceTemplate?.(nextRequest) : undefined;
       if (prepared) {
         acceptHash(prepared.templateHash);
       } else {
@@ -264,6 +270,12 @@ export function useOutpatientEmrAnalysis(
       const localRequest = { ...nextRequest, ...prepared.source };
       const identityWords = [localRequest.patient?.name, localRequest.patient?.idPi, localRequest.visitId];
       const policy = parsedTemplate.fieldPolicy;
+      const restoredFields = restoredGeneration && isSameOutpatientEmrAnalysisRequestSnapshot(restoredGeneration.request, nextRequest)
+        && restoredGeneration.templateHash === prepared.templateHash
+        && restoredGeneration.snapshotId === parsedTemplate.snapshotId
+        && restoredGeneration.policyRevision === policy?.revision && restoredGeneration.ruleSetVersion === policy?.ruleSetVersion
+        ? restoredGeneration.fieldValues : undefined;
+      if (!restoredFields) completedGeneration = undefined;
       if (initialDraft && policy && (initialDraft.snapshotId !== parsedTemplate.snapshotId
         || initialDraft.policyRevision !== policy.revision || initialDraft.ruleSetVersion !== policy.ruleSetVersion)) {
         initialDraft = undefined;
@@ -308,16 +320,16 @@ export function useOutpatientEmrAnalysis(
         .map(({ id, name, recordField, articleName }) => ({
           id, name, recordField, articleName, value: fieldValues.value[id], source: 'doctor' as const,
         }));
-      const generatedValues = !modelFields.length ? {} : initialDraft
-        ? normalizeOutpatientEmrModelValues(initialDraft.fieldValues, modelFields)
-        : await analyzeFields({
-          request: withOutpatientEmrDoctorEdits(localRequest, doctorTemplateEdits),
-          fields: modelFields,
-          templateNarrative: describeOutpatientEmrNarrative(parseOutpatientEmrNarrative(parsedTemplate.sanitizedHtml, parsedTemplate.targetFields), identityWords),
-          templateReferenceChapters: describeOutpatientTemplateReferences(parsedTemplate, prepared.source.templateDefinition, identityWords, modelFields),
-          ...(parsedTemplate.templateSourceNotes?.length ? { templateSourceNotes: parsedTemplate.templateSourceNotes } : {}),
-          signal: abortController.signal,
-        });
+      const priorValues = !modelFields.length ? {} : restoredFields
+        ?? (initialDraft && normalizeOutpatientEmrModelValues(initialDraft.fieldValues, modelFields));
+      const generatedValues = priorValues ?? await analyzeFields({
+        request: withOutpatientEmrDoctorEdits(localRequest, doctorTemplateEdits),
+        fields: modelFields,
+        templateNarrative: describeOutpatientEmrNarrative(parseOutpatientEmrNarrative(parsedTemplate.sanitizedHtml, parsedTemplate.targetFields), identityWords),
+        templateReferenceChapters: describeOutpatientTemplateReferences(parsedTemplate, prepared.source.templateDefinition, identityWords, modelFields),
+        ...(parsedTemplate.templateSourceNotes?.length ? { templateSourceNotes: parsedTemplate.templateSourceNotes } : {}),
+        signal: abortController.signal,
+      });
       if (token !== runToken || abortController.signal.aborted) return false;
 
       const mergedValues = { ...fieldValues.value };
@@ -332,6 +344,12 @@ export function useOutpatientEmrAnalysis(
       });
       fieldValues.value = mergedValues;
       fieldValueSources.value = mergedSources;
+      if (dependencies.getPreparedVoiceTemplate && parsedTemplate.snapshotId && policy) {
+        completedGeneration = {
+          request: nextRequest, templateHash: prepared.templateHash, snapshotId: parsedTemplate.snapshotId,
+          policyRevision: policy.revision, ruleSetVersion: policy.ruleSetVersion, fieldValues: generatedValues,
+        };
+      }
       analysisStatus.value = 'ready';
       return true;
     } catch (error) {
@@ -339,6 +357,7 @@ export function useOutpatientEmrAnalysis(
         return false;
       }
       const resolved = resolveError(error);
+      completedGeneration = undefined;
       analysisErrorCode.value = resolved.code;
       analysisErrorMessage.value = resolved.message;
       analysisStatus.value = 'error';
@@ -381,7 +400,11 @@ export function useOutpatientEmrAnalysis(
     return prepared.template;
   }
 
-  async function start(nextRequest: OutpatientEmrAnalysisRequest, initialDraft?: VoiceOutpatientEmrInitialDraft): Promise<boolean> {
+  async function start(
+    nextRequest: OutpatientEmrAnalysisRequest,
+    initialDraft?: VoiceOutpatientEmrInitialDraft,
+    restoredGeneration?: CompletedOutpatientEmrGeneration,
+  ): Promise<boolean> {
     const current = request.value;
     if (current?.requestId === nextRequest.requestId) {
       if (isSameOutpatientEmrAnalysisRequestSnapshot(current, nextRequest)) {
@@ -391,7 +414,7 @@ export function useOutpatientEmrAnalysis(
       analysisErrorMessage.value = '同一 requestId 不能用于不同就诊或模板。';
       return false;
     }
-    return runAnalysis(nextRequest, false, initialDraft);
+    return runAnalysis(nextRequest, false, initialDraft, restoredGeneration);
   }
 
   async function retry(): Promise<boolean> {
@@ -588,6 +611,7 @@ export function useOutpatientEmrAnalysis(
     templateHash,
     targetFields,
     aiTargetCount, generatedCount, resultSummary, refreshPolicyForModel,
+    getCompletedGeneration: () => completedGeneration,
     dictionaryValidationIssue,
     dictionaryValidationMessage,
     fieldConflicts,

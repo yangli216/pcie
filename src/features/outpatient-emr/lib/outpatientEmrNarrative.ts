@@ -329,7 +329,7 @@ function scanNarrative(
 
     article.childNodes.forEach(scan);
     flush();
-    if (documentScan && chapter && (chapter.fields.length || !article.querySelector(SLOT))) {
+    if (documentScan && chapter && (chapter.fields.length || chapter.referenceSlots?.length || !article.querySelector(SLOT))) {
       documentScan.chapters.push(chapter);
     }
   }

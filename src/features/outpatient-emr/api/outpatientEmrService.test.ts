@@ -150,7 +150,10 @@ describe('buildOutpatientEmrAnalysisMessages', () => {
 });
 
 describe('analyzeOutpatientEmrFields', () => {
-  it('makes exactly one chatFast call and scopes the parsed response', async () => {
+  it.each([
+    { reviewedSectionOnly: false, title: '门诊病历字段生成' },
+    { reviewedSectionOnly: true, title: '门诊病历章节修订' },
+  ])('records one $title call and scopes the parsed response', async ({ reviewedSectionOnly, title }) => {
     const chat = vi.fn().mockResolvedValue(JSON.stringify({
       personalHistory: '既往吸烟，已戒烟。',
       familyHistory: { invalid: true },
@@ -158,7 +161,7 @@ describe('analyzeOutpatientEmrFields', () => {
     }));
 
     const values = await analyzeOutpatientEmrFields(
-      { request, fields },
+      { request, fields, reviewedSectionOnly },
       { chatFast: chat },
     );
 
@@ -177,6 +180,7 @@ describe('analyzeOutpatientEmrFields', () => {
           consultationId: 'VIS-001',
           sourceModule: 'outpatient-emr',
           operationAction: `analyze-template-fields:${OUTPATIENT_EMR_PROMPT_VERSION}`,
+          title,
         }),
       }),
     );
@@ -192,6 +196,25 @@ describe('analyzeOutpatientEmrFields', () => {
       { chatFast: chat },
     )).rejects.toMatchObject({ name: 'AbortError' });
     expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('passes cancellation to an in-flight chat and ignores its late response', async () => {
+    const controller = new AbortController();
+    let finish!: (result: string) => void;
+    const chat = vi.fn().mockReturnValue(new Promise<string>((resolve) => { finish = resolve; }));
+    const parseJson = vi.fn();
+    const pending = analyzeOutpatientEmrFields(
+      { request, fields, signal: controller.signal },
+      { chatFast: chat, parseJson },
+    );
+    expect(chat.mock.calls[0][4].signal).toBe(controller.signal);
+
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    finish('{"personalHistory":"迟到的旧结果"}');
+    await Promise.resolve();
+    expect(parseJson).not.toHaveBeenCalled();
+    expect(chat).toHaveBeenCalledOnce();
   });
 
   it('keeps explicit empty or unmatched dictionary results empty instead of inheriting the template selection', async () => {

@@ -723,13 +723,14 @@ export function useVoiceOutpatientEmrRecord(
       deferredClinicalRequest.value = nextRequest;
       return;
     }
-    if (waiting && !initialDraft && !sameSession) {
-      if (analysis.request.value) reset();
-      return;
-    }
     const cache = nextRequest && voiceOutpatientEmrDraftCache.draft
       && isSameOutpatientEmrAnalysisRequestSnapshot(voiceOutpatientEmrDraftCache.draft.request, nextRequest)
       ? voiceOutpatientEmrDraftCache.draft : null;
+    const generation = cache?.initialDraftKey === draftKey ? cache.generation : undefined;
+    if (waiting && !initialDraft && !sameSession && !generation) {
+      if (analysis.request.value) reset();
+      return;
+    }
     const preservedEdits = sameSession ? collectDoctorEdits() : cache?.values ?? null;
     const previousFields = analysis.targetFields.value.length ? analysis.targetFields.value : pendingEditFields;
     const preservedFields = sameSession ? previousFields : cache?.fields ?? [];
@@ -743,16 +744,19 @@ export function useVoiceOutpatientEmrRecord(
     appliedInitialDraft = draftKey;
     pendingDoctorEdits = preservedEdits;
     pendingEditFields = preservedFields;
-    if (nextRequest) void analysis.start(nextRequest, initialDraft);
+    if (nextRequest) void analysis.start(nextRequest, initialDraft, generation);
   }, { immediate: true, flush: 'sync' });
 
   onScopeDispose(() => {
     const request = currentRequest.value;
     const values = collectDoctorEdits();
-    voiceOutpatientEmrDraftCache.draft = cacheEpoch === voiceOutpatientEmrDraftCache.epoch
-      && request && isCurrent.value && (Object.keys(values).length > 0 || Object.keys(reviewedSections.value).length > 0)
-      ? { request, values, reviewedSections: reviewedSections.value, fields: analysis.targetFields.value.length ? analysis.targetFields.value : pendingEditFields }
-      : null;
+    if (cacheEpoch === voiceOutpatientEmrDraftCache.epoch && request && isCurrent.value) {
+      const generation = analysis.getCompletedGeneration();
+      voiceOutpatientEmrDraftCache.draft = generation || Object.keys(values).length || Object.keys(reviewedSections.value).length
+        ? { request, values, generation, initialDraftKey: appliedInitialDraft, reviewedSections: reviewedSections.value,
+          fields: analysis.targetFields.value.length ? analysis.targetFields.value : pendingEditFields }
+        : null;
+    }
     stopSectionRuns();
     pendingDoctorEdits = null;
     revision += 1;

@@ -134,6 +134,17 @@ function firstVoiceDraft(fieldValues: VoiceOutpatientEmrInitialDraft['fieldValue
     targetFieldIds: [...template.targetFieldIds], fieldValues };
 }
 
+function savedTemplate(snapshotId = 'SYN-SNAPSHOT', revision = 0) {
+  const { template } = context();
+  const { fields } = parseOutpatientEmrTemplate(template.templateHtml, template.templateDefinition, template.targetFieldIds);
+  return {
+    schemaVersion: 'outpatient-emr-template-pair-resolution.v2' as const, cacheHit: true, id: snapshotId,
+    templateId: template.templateId, templateHash: 'SYN-HASH', receivedAt: 1,
+    parseResult: { schemaVersion: 'outpatient-emr-template-pair.v1' as const, fields },
+    fieldPolicy: { ...syntheticFieldPolicy(fields), revision },
+  };
+}
+
 describe('useVoiceOutpatientEmrRecord', () => {
   it('reuses the saved field instruction for a single chapter edit and preserves out-of-chapter HIS evidence', async () => {
     const { templateHtml, templateDefinition, templateId, templateName } = policyWire.request;
@@ -255,7 +266,7 @@ describe('useVoiceOutpatientEmrRecord', () => {
     expect(controller.fieldValues.value.chiefComplaint).toBe('');
   });
 
-  it('reuses the approved first-stream template and decoded pair without a second parse or snapshot request', async () => {
+  it('consumes the prepared first-stream draft directly and rechecks a disabled template on remount', async () => {
     const session = context();
     const source = await loadVoiceOutpatientEmrTemplateSource(session, async input => input);
     const template = parseOutpatientEmrTemplate(source.templateHtml, source.templateDefinition, session.template.targetFieldIds);
@@ -263,15 +274,28 @@ describe('useVoiceOutpatientEmrRecord', () => {
     const fields = template.targetFields.map(f => ({ ...f, aiSuitable: true, generationRule: fieldPolicy.fields.find(rule => rule.fieldId === f.id) }));
     const getPreparedVoiceTemplate = vi.fn(() => ({ template: { ...template, targetFields: fields, fieldPolicy, snapshotId: 'SYN-SNAPSHOT' }, source, templateHash: 'SYN-HASH' }));
     const unexpected = vi.fn(() => { throw new Error('不应重复准备模板'); });
-    const { controller, analyzeFields } = setup({
+    const input = { context: session, initialDraft: firstVoiceDraft({ chiefComplaint: '首轮结果' }) };
+    const { controller, analyzeFields, scope } = setup({
       getPreparedVoiceTemplate, normalizeTemplateSource: unexpected, hashTemplate: unexpected,
       resolveTemplateSnapshot: unexpected, restoreTemplateFromSnapshot: unexpected,
       parseTemplate: unexpected, persistTemplateSnapshot: unexpected,
-    }, { context: session, initialDraft: firstVoiceDraft({ chiefComplaint: '首轮结果' }) });
+    }, input);
     await vi.waitFor(() => expect(controller.analysisStatus.value).toBe('ready'));
     expect(controller.fieldValues.value.chiefComplaint).toBe('首轮结果');
     expect(getPreparedVoiceTemplate).toHaveBeenCalledOnce();
     expect(unexpected).not.toHaveBeenCalled();
+    expect(analyzeFields).not.toHaveBeenCalled();
+    scope.stop();
+
+    const disabled = savedTemplate('SYN-SNAPSHOT', 1);
+    disabled.fieldPolicy.templateState = 'disabled';
+    const resolveTemplateSnapshot = vi.fn().mockResolvedValue(disabled);
+    const reopened = setup({ getPreparedVoiceTemplate, resolveTemplateSnapshot, analyzeFields }, input);
+    await vi.waitFor(() => expect(reopened.controller.analysisStatus.value).toBe('ready'));
+    expect(resolveTemplateSnapshot).toHaveBeenCalledOnce();
+    expect(reopened.controller.aiTargetCount.value).toBe(0);
+    expect(reopened.controller.fieldValues.value.chiefComplaint).toBe('');
+    expect(reopened.controller.buildConfirmedPayload()?.fieldValues).toEqual({});
     expect(analyzeFields).not.toHaveBeenCalled();
   });
 
@@ -767,19 +791,92 @@ describe('useVoiceOutpatientEmrRecord', () => {
     expect(controller.canSubmit.value).toBe(false);
   });
 
-  it('restores only doctor edits after collapse when the entire request snapshot matches', async () => {
-    const original = setup({
-      analyzeFields: vi.fn().mockResolvedValue({ chiefComplaint: '首轮模型内容', familyHistory: '旧模型家族史' }),
-    });
-    await vi.waitFor(() => expect(original.controller.canSubmit.value).toBe(true));
-    original.controller.updateFieldValue('chiefComplaint', '收起前医生修改');
-    original.scope.stop();
-    const restored = setup({
-      analyzeFields: vi.fn().mockResolvedValue({ chiefComplaint: '重新生成主诉', familyHistory: '新模型家族史' }),
-    });
-    await vi.waitFor(() => expect(restored.controller.canSubmit.value).toBe(true));
-    expect(restored.controller.fieldValues.value).toEqual({ chiefComplaint: '收起前医生修改', familyHistory: '新模型家族史' });
-    expect(restored.controller.fieldValueSources.value).toEqual({ chiefComplaint: 'doctor', familyHistory: 'ai' });
+  it.each([false, true])('rechecks policy and reuses the completed draft across repeated remounts (doctor cleared a field: %s)', async (cleared) => {
+    const analyzeFields = vi.fn().mockResolvedValueOnce({ chiefComplaint: '首轮主诉', familyHistory: '' })
+      .mockResolvedValue({ chiefComplaint: '重试主诉', familyHistory: '重试家族史' });
+    const resolveTemplateSnapshot = vi.fn().mockResolvedValue(savedTemplate());
+    const deps = { analyzeFields, resolveTemplateSnapshot };
+    let page = setup(deps);
+    await vi.waitFor(() => expect(page.controller.analysisStatus.value).toBe('ready'));
+    if (cleared) page.controller.updateFieldValue('chiefComplaint', '');
+    for (const expectedLookups of [2, 3]) {
+      page.scope.stop();
+      page = setup(deps);
+      await vi.waitFor(() => expect(page.controller.analysisStatus.value).toBe('ready'));
+      expect(resolveTemplateSnapshot).toHaveBeenCalledTimes(expectedLookups);
+      expect(analyzeFields).toHaveBeenCalledTimes(1);
+      expect(page.controller.fieldValues.value).toEqual({ chiefComplaint: cleared ? '' : '首轮主诉', familyHistory: '' });
+      expect(page.controller.fieldValueSources.value).toEqual({ chiefComplaint: cleared ? 'doctor' : 'ai', familyHistory: 'empty' });
+    }
+    await expect(page.controller.retry()).resolves.toBe(true);
+    expect(analyzeFields).toHaveBeenCalledTimes(2);
+    expect(page.controller.fieldValues.value).toEqual({ chiefComplaint: cleared ? '' : '重试主诉', familyHistory: '重试家族史' });
+  });
+
+  it('keeps the completed generation when a reopened page closes during its policy check', async () => {
+    const snapshot = savedTemplate();
+    const pending = deferred<typeof snapshot>();
+    const resolveTemplateSnapshot = vi.fn().mockResolvedValueOnce(snapshot)
+      .mockReturnValueOnce(pending.promise).mockResolvedValue(snapshot);
+    const analyzeFields = vi.fn().mockResolvedValue({ chiefComplaint: '首轮主诉', familyHistory: '' });
+    const deps = { resolveTemplateSnapshot, analyzeFields };
+    const first = setup(deps);
+    await vi.waitFor(() => expect(first.controller.analysisStatus.value).toBe('ready'));
+    first.scope.stop();
+    const interrupted = setup(deps);
+    await vi.waitFor(() => expect(resolveTemplateSnapshot).toHaveBeenCalledTimes(2));
+    expect(interrupted.controller.analysisStatus.value).toBe('analyzing');
+    interrupted.scope.stop();
+    const reopened = setup(deps);
+    await vi.waitFor(() => expect(reopened.controller.analysisStatus.value).toBe('ready'));
+    pending.resolve(snapshot);
+    await nextTick();
+    expect(resolveTemplateSnapshot).toHaveBeenCalledTimes(3);
+    expect(analyzeFields).toHaveBeenCalledTimes(1);
+    expect(reopened.controller.fieldValues.value.chiefComplaint).toBe('首轮主诉');
+  });
+
+  it.each([
+    ['a new snapshot id', 'SYN-REBUILT', 0],
+    ['a different policy revision', 'SYN-SNAPSHOT', 1],
+  ] as const)('regenerates on remount with the same hash but %s', async (_reason, id, revision) => {
+    const resolveTemplateSnapshot = vi.fn().mockResolvedValueOnce(savedTemplate())
+      .mockResolvedValue(savedTemplate(id, revision));
+    const analyzeFields = vi.fn().mockResolvedValueOnce({ chiefComplaint: '旧映射结果', familyHistory: '旧家族史' })
+      .mockResolvedValue({ chiefComplaint: '新映射结果', familyHistory: '新家族史' });
+    const first = setup({ analyzeFields, resolveTemplateSnapshot });
+    await vi.waitFor(() => expect(first.controller.analysisStatus.value).toBe('ready'));
+    first.controller.updateFieldValue('familyHistory', '');
+    first.scope.stop();
+    const reopened = setup({ analyzeFields, resolveTemplateSnapshot });
+    await vi.waitFor(() => expect(reopened.controller.analysisStatus.value).toBe('ready'));
+    expect(resolveTemplateSnapshot).toHaveBeenCalledTimes(2);
+    expect(analyzeFields).toHaveBeenCalledTimes(2);
+    expect(reopened.controller.fieldValues.value).toEqual({ chiefComplaint: '新映射结果', familyHistory: '' });
+    expect(reopened.controller.fieldValueSources.value).toEqual({ chiefComplaint: 'ai', familyHistory: 'doctor' });
+  });
+
+  it.each(['pending', 'failed'] as const)('starts fresh on remount after a %s model call', async (status) => {
+    const firstRun = deferred<Record<string, string>>();
+    const analyzeFields = vi.fn().mockReturnValueOnce(firstRun.promise)
+      .mockResolvedValue({ chiefComplaint: '本次生成', familyHistory: '本次家族史' });
+    const first = setup({ analyzeFields });
+    await vi.waitFor(() => expect(analyzeFields).toHaveBeenCalledTimes(1));
+    first.controller.updateFieldValue('familyHistory', '');
+    if (status === 'failed') {
+      firstRun.reject(new Error('合成模型失败'));
+      await vi.waitFor(() => expect(first.controller.analysisStatus.value).toBe('error'));
+    }
+    first.scope.stop();
+    const reopened = setup({ analyzeFields });
+    await vi.waitFor(() => expect(reopened.controller.analysisStatus.value).toBe('ready'));
+    if (status === 'pending') {
+      firstRun.resolve({ chiefComplaint: '迟到结果', familyHistory: '旧家族史' });
+      await nextTick();
+    }
+    expect(analyzeFields).toHaveBeenCalledTimes(2);
+    expect(reopened.controller.fieldValues.value).toEqual({ chiefComplaint: '本次生成', familyHistory: '' });
+    expect(reopened.controller.fieldValueSources.value.familyHistory).toBe('doctor');
   });
 
   it('retains the exact cached draft while a remounted page is still restoring clinical input', async () => {

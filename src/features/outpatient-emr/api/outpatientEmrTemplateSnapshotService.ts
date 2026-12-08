@@ -63,6 +63,7 @@ export interface OutpatientEmrTemplateParseSnapshot {
 export interface OutpatientEmrTemplateSnapshotRequest {
   schemaVersion: 'outpatient-emr-template-pair-snapshot.v2';
   supportsFieldVisibility: true;
+  supportsTemplateIdReuse: true;
   templateId: string;
   templateName: string;
   templateHash: string;
@@ -85,6 +86,7 @@ export interface OutpatientEmrTemplateSnapshotReceipt {
 export interface OutpatientEmrTemplateSnapshotResolveRequest {
   schemaVersion: typeof RESOLVE_SCHEMA;
   supportsFieldVisibility: true;
+  supportsTemplateIdReuse: true;
   templateId: string;
   templateHash: string;
 }
@@ -264,8 +266,8 @@ function parseSnapshot(value: unknown): OutpatientEmrTemplateParseSnapshot {
   if (record.schemaVersion !== PARSE_SCHEMA) {
     throw new Error(`parseResult.schemaVersion 只支持 ${PARSE_SCHEMA}。`);
   }
-  if (!Array.isArray(record.fields) || record.fields.length === 0) {
-    throw new Error('parseResult.fields 必须是非空数组。');
+  if (!Array.isArray(record.fields)) {
+    throw new Error('parseResult.fields 必须是数组。');
   }
   const byId = new Map<string, OutpatientEmrTemplateField>();
   const seen = new Set<string>();
@@ -289,7 +291,7 @@ function parseSnapshot(value: unknown): OutpatientEmrTemplateParseSnapshot {
     }
   });
   const fields = Array.from(byId.values());
-  if (!fields.length) throw firstIssue || new Error('parseResult.fields 没有可识别的字段。');
+  if (!fields.length && record.fields.length > 0) throw firstIssue || new Error('parseResult.fields 没有可识别的字段。');
   return { schemaVersion: PARSE_SCHEMA, fields };
 }
 
@@ -354,7 +356,7 @@ function parseResolution(
   if (!SHA256_PATTERN.test(templateHash)) {
     throw new Error('模板历史解析响应 templateHash 不是 64 位小写 SHA-256。');
   }
-  if (templateId !== expected.templateId || templateHash !== expected.templateHash) {
+  if (templateId !== expected.templateId || (!cacheHit && templateHash !== expected.templateHash)) {
     throw new Error('模板历史解析响应身份与当前模板不一致。');
   }
   if (!cacheHit) {
@@ -399,7 +401,8 @@ function parseReceipt(value: unknown, expectedHash: string, expectedId: string):
   const templateHash = requireString(record, 'templateHash', '模板解析登记响应');
   if (record.schemaVersion !== 'outpatient-emr-template-pair-receipt.v2' || record.templateId !== expectedId)
     throw new Error('模板解析登记响应版本或模板 ID 不一致，请核对服务端版本。');
-  if (templateHash !== expectedHash) throw new Error('模板解析登记响应 hash 与当前模板不一致。');
+  const deduplicated = requireBoolean(record, 'deduplicated', '模板解析登记响应');
+  if (!SHA256_PATTERN.test(templateHash) || (!deduplicated && templateHash !== expectedHash)) throw new Error('模板解析登记响应 hash 与当前模板不一致。');
   return {
     schemaVersion: 'outpatient-emr-template-pair-receipt.v2',
     templateId: expectedId,
@@ -407,7 +410,7 @@ function parseReceipt(value: unknown, expectedHash: string, expectedId: string):
     fieldPolicy: parsePolicy(record.fieldPolicy),
     id: requireString(record, 'id', '模板解析登记响应'),
     templateHash,
-    deduplicated: requireBoolean(record, 'deduplicated', '模板解析登记响应'),
+    deduplicated,
     receivedAt: requireTimestamp(record.receivedAt, '模板解析登记响应.receivedAt'),
   };
 }
@@ -418,6 +421,7 @@ export function buildOutpatientEmrTemplateSnapshotRequest(
   return {
     schemaVersion: 'outpatient-emr-template-pair-snapshot.v2',
     supportsFieldVisibility: true,
+    supportsTemplateIdReuse: true,
     templateId: input.request.templateId,
     templateName: input.request.templateName,
     templateHash: input.templateHash,
@@ -436,6 +440,7 @@ export function buildOutpatientEmrTemplateSnapshotResolveRequest(
   return {
     schemaVersion: RESOLVE_SCHEMA,
     supportsFieldVisibility: true,
+    supportsTemplateIdReuse: true,
     templateId: input.templateId,
     templateHash: input.templateHash,
   };

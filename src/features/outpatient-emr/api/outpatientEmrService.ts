@@ -98,13 +98,14 @@ export async function analyzeOutpatientEmrFields(
   const requestChatFast = dependencies.chatFast || chatFast;
   const rawOutput = await waitForChatFast(
     requestChatFast(messages, undefined, undefined, undefined, {
+      signal: input.signal,
       traceContext: {
         consultationId: input.request.visitId,
         scene: 'outpatient-emr-analysis',
         sourceModule: 'outpatient-emr',
         operationModule: 'outpatient-emr',
         operationAction: `analyze-template-fields:${OUTPATIENT_EMR_PROMPT_VERSION}`,
-        title: '门诊病历模板分析',
+        title: input.reviewedSectionOnly ? '门诊病历章节修订' : '门诊病历字段生成',
       },
     }),
     input.signal,
