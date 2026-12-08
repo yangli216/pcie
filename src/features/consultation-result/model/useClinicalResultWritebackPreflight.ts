@@ -1,7 +1,9 @@
 import type { Ref } from 'vue';
 import type { Diagnosis, TreatmentRecommendation } from '@/types/consultation';
+import type { MedicalItem } from '@/services/medicalData';
+import { findAvailableAuxiliaryCatalogItem, rebindAuxiliaryCatalogTreatment } from '../../clinical-result/medicalItemMatchedItem';
 import { buildInventoryBlockedSubmitMessage } from '../../clinical-result/consultationSubmitPayload';
-import { getStandardDiagnosisId } from '../../clinical-result/recordConfirmedPayload';
+import { getMatchedMedicalItemClientId, getStandardDiagnosisId } from '../../clinical-result/recordConfirmedPayload';
 import {
   validateTreatmentRequiredFields,
   type TreatmentRequiredFieldResolverOptions,
@@ -33,6 +35,9 @@ export interface ClinicalResultWritebackPreflightResult {
 export interface ClinicalResultWritebackPreflightInput {
   includeDiagnosis?: boolean;
   treatments?: readonly TreatmentRecommendation[];
+  getAvailableExamLabItems?: () => Promise<readonly MedicalItem[]>;
+  includeRestricted?: boolean;
+  isCurrentSubmission?: () => boolean;
 }
 
 export function useClinicalResultWritebackPreflight(options: ClinicalResultWritebackPreflightOptions) {
@@ -52,9 +57,44 @@ export function useClinicalResultWritebackPreflight(options: ClinicalResultWrite
       }
     }
 
-    const selected = input.treatments
+    const original = input.treatments
       ? [...input.treatments]
       : options.treatments.value.filter((item) => item.selected);
+    const selected = [...original];
+    const hasExamLab = selected.some(item => item.type === 'exam' || item.type === 'lab_test');
+    const currentBindings = new Map<TreatmentRecommendation, { card: TreatmentRecommendation; binding: Omit<MedicalItem, 'category'> }>();
+    if (hasExamLab && input.getAvailableExamLabItems) {
+      let catalog: readonly MedicalItem[];
+      try {
+        catalog = await input.getAvailableExamLabItems();
+      } catch {
+        if (input.isCurrentSubmission?.() !== false) {
+          options.notify?.('当前可开检查检验目录暂不可用，请重试，或取消检查检验后提交其他内容。', 'warning');
+        }
+        return block();
+      }
+      if (input.isCurrentSubmission?.() === false) return block();
+      const unavailable = [];
+      for (const [index, rec] of original.entries()) {
+        if (rec.type !== 'exam' && rec.type !== 'lab_test') continue;
+        const item = findAvailableAuxiliaryCatalogItem(rec, catalog, { includeRestricted: input.includeRestricted });
+        if (item) {
+          const rebound = rebindAuxiliaryCatalogTreatment(rec, item);
+          selected[index] = rebound;
+          currentBindings.set(rebound, { card: rec, binding: rebound.matchedItem });
+        } else {
+          unavailable.push(rec);
+        }
+      }
+      if (unavailable.length) {
+        options.notify?.(`${unavailable.map(item => item.name).join('、')} 当前不可开立，请重新核对后提交。`, 'warning');
+        return block();
+      }
+    }
+    function editableCard(item: TreatmentRecommendation) {
+      const card = currentBindings.get(item)?.card;
+      return card ? Object.assign(card, item) : item;
+    }
     const medicinesReady = await Promise.all(selected
       .filter((item) => item.type === 'medicine')
       .map((item) => options.ensureMedicineSelectable(item, true)));
@@ -76,24 +116,33 @@ export function useClinicalResultWritebackPreflight(options: ClinicalResultWrite
     if (selectedNonMedicines.length > 0) {
       await Promise.all(selectedNonMedicines.map((item) => options.hydrateMedicalItemDetail(item)));
     }
+    if (input.isCurrentSubmission?.() === false) return block();
+    // Detail hydration can add metadata and part options. Catalog identity and order bindings
+    // still come from the actual openable row, even when the detail service supplies an older value.
+    for (const [rec, { binding: catalogBinding }] of currentBindings) {
+      const detail = rec.matchedItem;
+      const supplied = Object.fromEntries(Object.entries(catalogBinding).filter(([, value]) => value !== undefined && value !== ''));
+      const idCli = getMatchedMedicalItemClientId({ ...rec, matchedItem: catalogBinding });
+      rec.matchedItem = { ...detail, ...supplied, raw: { ...detail?.raw, ...catalogBinding.raw, ...(idCli ? { idCli } : {}) } };
+    }
 
     const missingPharmacy = selected.find((item) => !options.hasRequiredPharmacy(item));
     if (missingPharmacy) {
-      options.openPharmacySelector(missingPharmacy);
+      options.openPharmacySelector(editableCard(missingPharmacy));
       options.notify?.(`${missingPharmacy.name} 当前发药药房不可用，请选择实际拥有该药品的药房后再提交`, 'warning');
       return block(selected);
     }
 
     const missingExecDept = selected.find((item) => !options.hasRequiredExecDept(item));
     if (missingExecDept) {
-      options.openExecDeptSelector(missingExecDept);
+      options.openExecDeptSelector(editableCard(missingExecDept));
       options.notify?.(`${missingExecDept.name} 未设置执行科室，请先设置后再提交`, 'warning');
       return block(selected);
     }
 
     const missingBodySite = selected.find((item) => !options.hasRequiredBodySite(item));
     if (missingBodySite) {
-      options.openBodySiteSelector(missingBodySite);
+      options.openBodySiteSelector(editableCard(missingBodySite));
       options.notify?.(`${missingBodySite.name} 未设置检查部位，请先设置后再提交`, 'warning');
       return block(selected);
     }
@@ -106,7 +155,7 @@ export function useClinicalResultWritebackPreflight(options: ClinicalResultWrite
       .find(({ result }) => !result.ready);
     if (invalidRequiredFields) {
       if (invalidRequiredFields.result.issues[0]?.field === 'idPart') {
-        options.openBodySiteSelector(invalidRequiredFields.item);
+        options.openBodySiteSelector(editableCard(invalidRequiredFields.item));
       }
       options.notify?.(invalidRequiredFields.result.issues[0]?.message || `${invalidRequiredFields.item.name} 缺少必要字段，请补齐后再提交`, 'warning');
       return block(selected);

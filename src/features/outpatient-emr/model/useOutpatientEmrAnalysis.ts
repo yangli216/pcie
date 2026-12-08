@@ -21,7 +21,7 @@ import {
   normalizeOutpatientEmrModelValues,
 } from '../lib/outpatientEmrWriteback';
 import { prepareOutpatientEmrTemplate, type PreparedOutpatientEmrTemplate } from '../lib/prepareOutpatientEmrTemplate';
-import { describeOutpatientEmrNarrative, parseOutpatientEmrNarrative } from '../lib/outpatientEmrNarrative';
+import { describeOutpatientEmrNarrative, outpatientEmrPrecautionsControlValue, outpatientEmrPrecautionsEndings, parseOutpatientEmrNarrative } from '../lib/outpatientEmrNarrative';
 import { describeOutpatientTemplateReferences, matchesVoiceOutpatientRecognitionTemplate } from '../lib/voiceOutpatientEmrRecognition';
 import { findInvalidOutpatientEmrDictionaryValue } from '../lib/outpatientEmrDictionary';
 import { isAdministrativeTemplateSlot } from '../lib/outpatientEmrPromptGenerator';
@@ -134,6 +134,12 @@ export function useOutpatientEmrAnalysis(
   const now = dependencies.now || Date.now;
 
   const targetFields = computed(() => template.value?.targetFields || []);
+  const voicePrecautionsEndings = computed(() => dependencies.getPreparedVoiceTemplate && template.value
+    ? outpatientEmrPrecautionsEndings(parseOutpatientEmrNarrative(template.value.sanitizedHtml, template.value.targetFields))
+    : undefined);
+  function generatedControlValue(fieldId: string, value: string | null): string | null {
+    return typeof value === 'string' ? outpatientEmrPrecautionsControlValue(value, voicePrecautionsEndings.value?.get(fieldId)) : value;
+  }
   const aiTargetCount = computed(() => targetFields.value.filter(field => field.aiSuitable).length);
   const generatedCount = computed(() => targetFields.value.filter(field => field.aiSuitable && !!fieldValues.value[field.id]?.trim()
     && ['ai', 'template-matched'].includes(fieldValueSources.value[field.id])).length);
@@ -320,7 +326,7 @@ export function useOutpatientEmrAnalysis(
         if (!field.aiSuitable || editedFieldIds.has(field.id) || revisedDuringGeneration.has(field.id)) return;
         if (Object.prototype.hasOwnProperty.call(structuredValues, field.id)) return;
         const value = Object.prototype.hasOwnProperty.call(generatedValues, field.id) ? generatedValues[field.id] : undefined;
-        const draft = resolveOutpatientEmrModelDraft(field, value === undefined ? '' : value);
+        const draft = resolveOutpatientEmrModelDraft(field, generatedControlValue(field.id, value === undefined ? '' : value));
         mergedValues[field.id] = draft.value;
         mergedSources[field.id] = draft.source;
       });
@@ -414,7 +420,7 @@ export function useOutpatientEmrAnalysis(
       if (sectionClear) editedFieldIds.delete(field.id);
       else if (editedFieldIds.has(field.id)) continue;
       revisedDuringGeneration.add(field.id);
-      const value = normalized[field.id];
+      const value = generatedControlValue(field.id, normalized[field.id]);
       const draft = value ? resolveOutpatientEmrModelDraft(field, value)
         : { value: '', source: sectionClear ? 'doctor' as const : 'empty' as const };
       values[field.id] = draft.value;

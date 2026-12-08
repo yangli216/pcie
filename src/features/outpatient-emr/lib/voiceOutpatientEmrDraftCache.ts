@@ -9,6 +9,8 @@ export type ReviewedVoiceSections = Record<string, {
   ruleSetVersion?: string;
   text: string;
   values?: Record<string, string | null>;
+  /** An existing exam description the doctor was editing, including when a pending mapping temporarily unbinds it. */
+  previousExamDetailId?: string;
   error?: string;
 }>;
 

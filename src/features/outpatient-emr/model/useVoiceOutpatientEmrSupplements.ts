@@ -20,7 +20,7 @@ export function useVoiceOutpatientEmrSupplements(options: {
   apply: (fields: OutpatientEmrTemplateField[], values: Record<string, string>) => void;
 }) {
   let owner: object | null = null;
-  let lastPrecautions: { id: string; value: string } | undefined;
+  let lastPrecautions: { id: string; source: string; value: string } | undefined;
   watch(() => [options.owner(), options.ready(), options.chapters(), options.source(), options.values(), options.sources()] as const,
     ([nextOwner, ready, chapters, source, values, sources]) => {
       if (nextOwner !== owner) { owner = nextOwner; lastPrecautions = undefined; }
@@ -37,17 +37,24 @@ export function useVoiceOutpatientEmrSupplements(options: {
         if (next !== previous) { patches[field.id] = next; targets.set(field.id, field); }
       }
       const field = resolveVoiceSupplementTarget(chapters, 'precautions');
+      let filledPrecautions = false;
       if (field && !edited(field.id)) {
         const current = values[field.id] ?? '';
         const owned = lastPrecautions?.id === field.id && lastPrecautions.value === current;
         // A first-pass template paragraph is authoritative. Fill its empty slot;
         // later diagnosis-scope changes may replace only our own system value.
-        if ((!current || owned) && current !== source.precautions) {
+        if ((!current || owned) && current !== source.precautions && !(owned && lastPrecautions?.source === source.precautions)) {
           patches[field.id] = source.precautions;
           targets.set(field.id, field);
-          lastPrecautions = { id: field.id, value: source.precautions };
+          filledPrecautions = true;
         }
       }
-      if (targets.size) options.apply([...targets.values()], patches);
+      if (targets.size) {
+        options.apply([...targets.values()], patches);
+        if (field && filledPrecautions) {
+          // The stored value excludes the template's printed ending even when the cached source is a whole chapter.
+          lastPrecautions = { id: field.id, source: source.precautions, value: options.values()[field.id] ?? '' };
+        }
+      }
     }, { immediate: true });
 }

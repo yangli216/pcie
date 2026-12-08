@@ -6,7 +6,7 @@ import {
   HISTORY_DATA_ID_BY_SLOT,
   PHYSICAL_EXAM_DATA_ID_BY_SLOT,
 } from '@features/clinical-result/recordConfirmedEmrFieldValues';
-import { stripPhysicalExamStructuredNarrative } from '@features/clinical-result/physicalExamVitalTemplate';
+import { extractPhysicalExamVitalValues, stripPhysicalExamStructuredNarrative } from '@features/clinical-result/physicalExamVitalTemplate';
 
 interface StructuredHistoryChange {
   field: string;
@@ -46,6 +46,27 @@ function isOtherPhysicalExamField(field: OutpatientEmrTemplateField): boolean {
   return [field.id, field.name].some((value) => (
     OTHER_PHYSICAL_EXAM_FIELD_ALIASES.has(normalizeFieldAlias(value))
   ));
+}
+
+/** Only a chapter made up of dedicated vitals and one general exam control has an unambiguous remainder. */
+export function reviewedPhysicalExamDetailField(fields: readonly OutpatientEmrTemplateField[]): OutpatientEmrTemplateField | undefined {
+  const other = fields.filter(isOtherPhysicalExamField);
+  if (other.length !== 1 || fields.some(field => field.recordField !== 'physicalExam')) return;
+  const [detail] = other;
+  const vitalIds = Object.values(PHYSICAL_EXAM_DATA_ID_BY_SLOT);
+  if (['text', 'textarea'].includes(detail.type) && !detail.dictionaryItems.length
+    && fields.every(field => field.id === detail.id || vitalIds.includes(field.id))) return detail;
+}
+
+export function reviewedPhysicalExamDetailValue(
+  fieldId: string, reviewedText: string, result: Readonly<Record<string, string | null>>, previouslyFilled: boolean,
+): string | undefined {
+  const remaining = stripPhysicalExamStructuredNarrative(reviewedText);
+  if (remaining) return result[fieldId]?.trim() ? remaining : undefined;
+  // A missing model value alone means omit. Clear a previously populated textbox only when
+  // the doctor's actual edit leaves confirmed, mapped vitals in place of its descriptive content.
+  const vitals = Object.entries(extractPhysicalExamVitalValues(reviewedText));
+  if (previouslyFilled && vitals.length && vitals.every(([slot, value]) => result[PHYSICAL_EXAM_DATA_ID_BY_SLOT[slot]] === value)) return '';
 }
 
 function readPhysicalExamSection(recordContext: OutpatientEmrRecordContext): string | undefined {

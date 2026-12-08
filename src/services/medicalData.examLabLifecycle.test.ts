@@ -155,6 +155,25 @@ describe('medicalData exam/lab reception lifecycle', () => {
     expect(medicalDataService.getAllItems()).toEqual([]);
   });
 
+  it('keeps a late response from the previous department out of the active catalog', async () => {
+    let finishPrevious!: (items: unknown[]) => void;
+    const fetchItems = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finishPrevious = resolve; }))
+      .mockResolvedValueOnce([{ id: 'CURRENT', code: 'C', name: '当前检验', category: '检验' }]);
+    const adapter = createAdapter(fetchItems);
+    mocks.getHisAdapter.mockReturnValue(adapter);
+    const { medicalDataService } = await import('./medicalData');
+    const previous = medicalDataService.fetchAvailableExamLabItems();
+    adapter.getDefaultExecDeptId.mockReturnValue('DEPT-2');
+    const current = await medicalDataService.fetchAvailableExamLabItems();
+    finishPrevious([{ id: 'OLD', code: 'O', name: '原科室检验', category: '检验' }]);
+
+    await expect(previous).resolves.toEqual([]);
+    expect(current.map(item => item.id)).toEqual(['CURRENT']);
+    expect(medicalDataService.getAllItems()).toEqual(current);
+    await expect(medicalDataService.fetchAvailableExamLabItems()).resolves.toEqual(current);
+    expect(fetchItems).toHaveBeenCalledTimes(2);
+  });
+
   it('filters exam/lab rows before writing the remaining item catalog to SQLite', async () => {
     // 治疗目录理论上已在 HIS 映射层丢弃检查检验；这里仍混入一条检验，验证写库前的防御性过滤。
     const fetchTreatmentItems = vi.fn().mockResolvedValue([

@@ -6,7 +6,7 @@ import { matchesVoiceOutpatientRecognitionTemplate } from '@features/outpatient-
 import { buildVoiceOutpatientEmrRecordContext } from '@features/outpatient-emr/lib/voiceOutpatientEmr';
 import type { VoiceOutpatientEmrStartContext, OutpatientEmrPreparedWritebackPayload, OutpatientEmrRecordContext, OutpatientEmrRecordField } from '@features/outpatient-emr/types';
 import { useFemaleHistoryFields } from '@features/consultation-result/model/useFemaleHistoryFields';
-import { voiceTimingTracker, useVoiceTimingPresentation, restoreVoiceEditorSnapshot } from '@features/voice-consultation';
+import { voiceTimingTracker, useVoiceTimingPresentation, canRestoreVoiceEditorSnapshot, restoreVoiceEditorSnapshot } from '@features/voice-consultation';
 import {
   chronicRefillTimingTracker,
   useChronicRefillTimingPresentation,
@@ -20,7 +20,8 @@ import { PROMPTS } from '../prompts';
 import { getHisAdapter } from '../services/his';
 import { trackBusinessOperation } from '../services/operationTracker';
 import { getPatientContextId, getPatientContextVisitId } from '../utils/patientContext';
-import { medicalDataService, type DiagnosisItem } from '../services/medicalData';
+import { explicitlyRequestsRestrictedMedicalItem } from '../services/medicalCatalogPolicy';
+import { medicalDataService, type DiagnosisItem, type MedicalItem } from '../services/medicalData';
 import { useVoiceFeedback } from '@features/feedback';
 import {
   checkDiagnosis,
@@ -45,6 +46,7 @@ import type { VoiceIntentResult, MatchedTreatment, MatchedDiagnosis } from '@fea
 import {
   applyManualMatchCandidate,
   assessTreatmentCatalogMatch,
+  reconcileAuxiliaryCatalogTreatments,
   buildClinicalResultDiagnosisRequestSpec,
   buildDiagnosisScopedPrecautions,
   buildCurrentInformationMedicationHistory,
@@ -790,7 +792,11 @@ const templateRecordSections = computed(() => voiceTemplateDraft.chapterRows.val
   let bindingNote = '';
   if (voiceTemplateDraft.template.value && (text.trim() || boundCount)) {
     if (!chapter.fieldIds.length) bindingNote = '本章为只读资料，HIS 未提供可回写字段。';
-    else if (!boundCount) bindingNote = '本章正文尚无可回写字段，可在“选择回写 → 模板回写字段”中核对或补录。';
+    else if (!chapter.reviewed && text !== chapter.text && !(chapter.direct && chapter.fields.length === 1 && boundCount)) {
+      bindingNote = '部分 AI 补充仅在正文预览中显示，请在“选择回写 → 模板回写字段”中核对对应内容。';
+    } else if (!chapter.reviewed && !boundCount) {
+      bindingNote = '本章正文尚无可回写字段，可在“选择回写 → 模板回写字段”中核对或补录。';
+    }
   }
   return { ...chapter, text, suggestions, facts, bindingNote, readonly: !chapter.fieldIds.length, recordKey: null };
 }));
@@ -819,6 +825,10 @@ function updateReviewedRecord(section: (typeof recordSections.value)[number], te
   }
 }
 
+function templateChapterScopeKey(chapterId: string): string {
+  return JSON.stringify(['article', chapterId]);
+}
+
 const templateScopeRows = computed(() => {
   const rows = templateRecordSections.value.map(chapter => {
     const ids = new Set(chapter.boundFieldIds);
@@ -833,7 +843,7 @@ const templateScopeRows = computed(() => {
       }
     }
     return {
-      key: JSON.stringify(['article', chapter.key]), label: chapter.label, fieldIds: chapter.boundFieldIds,
+      key: templateChapterScopeKey(chapter.key), label: chapter.label, fieldIds: chapter.boundFieldIds,
       available: chapter.available, recordFields, projection,
       directText: chapter.direct && chapter.directText !== undefined
         ? { [chapter.direct.id]: chapter.fields.length === 1 ? chapter.text : chapter.directText } : {} as Record<string, string>,
@@ -959,6 +969,28 @@ const {
   schedulePersistEditorSnapshot,
 } = editorSnapshotPersistence;
 
+function isExamOrLabTreatment(item: TreatmentRecommendation): boolean {
+  return item.type === 'exam' || item.type === 'lab_test';
+}
+
+function includesRestrictedAuxiliaryOrders(items: readonly TreatmentRecommendation[]): boolean {
+  return explicitlyRequestsRestrictedMedicalItem([
+    chiefComplaint.value, historyOfPresentIllness.value,
+    ...items.filter(item => item.sourceType === 'explicit').map(item => item.originalName || item.name),
+  ].join(' '));
+}
+
+async function restoreAuxiliaryBindings(items: TreatmentRecommendation[], isCurrent: () => boolean) {
+  if (!items.some(isExamOrLabTreatment)) return items;
+  let catalog: MedicalItem[] = [];
+  try {
+    catalog = await medicalDataService.fetchAvailableExamLabItems({ force: true });
+  } catch {
+    if (isCurrent()) showToast?.('当前检查检验目录暂不可用，请稍后刷新方案。', 'warning');
+  }
+  return reconcileAuxiliaryCatalogTreatments(items, catalog, { includeRestricted: includesRestrictedAuxiliaryOrders(items) });
+}
+
 /**
  * 从缓存快照恢复编辑器状态。覆盖 LLM intentResult 已写入的初值。
  *
@@ -1016,7 +1048,9 @@ async function applyEditorSnapshot(snapshot: VoiceEditorSnapshot, isCurrent: () 
   if (Array.isArray(snapshot.treatments)) {
     if (snapshot.treatments.length > 0) await fetchPharmacyOptions();
     if (!isCurrent()) return;
-    treatments.value = snapshot.treatments as TreatmentRecommendation[];
+    const restored = await restoreAuxiliaryBindings(snapshot.treatments as TreatmentRecommendation[], isCurrent);
+    if (!isCurrent()) return;
+    treatments.value = restored;
     normalizeMedicinePharmacyValues(treatments.value);
     lastTreatmentDiagnosisKey.value =
       snapshot.treatmentDiagnosisKey || (snapshot.treatments.length > 0
@@ -1318,7 +1352,6 @@ const writebackFeedbackController = useWritebackFeedbackController({
     });
     persistEditorSnapshotImmediate();
     submitVoiceFinalUserLog();
-    voiceTemplateDraft.reset();
     completeVoiceConsultationFlow();
   },
 });
@@ -1934,8 +1967,13 @@ async function fetchAITreatment(
   if (!diagnosisIdentity) {
     return false;
   }
+  const requestedTypes: ClinicalResultRecommendationType[] = options.currentInformationMedication
+    ? ['medicine'] : resolveRequestedTreatmentTypes();
+  const verifyAuxiliary = resultChannel.value === 'voice' && requestedTypes.some(type => type === 'exam' || type === 'lab_test');
+  const catalogScope = verifyAuxiliary ? medicalDataService.getAvailableExamLabScopeKey() : null;
   const isCurrentTreatmentRequest = () => (
-    requestSeq === treatmentRequestSeq.value
+    !editorDisposed && requestSeq === treatmentRequestSeq.value
+    && (catalogScope === null || catalogScope === medicalDataService.getAvailableExamLabScopeKey())
     && requestPatientAnchorId === patientAnchorId.value
     && diagnosisIdentity === getDiagnosisIdentity(selectedDiagnosis.value)
     && (options.currentInformationMedication?.isCurrent() ?? true)
@@ -2010,8 +2048,6 @@ async function fetchAITreatment(
     diagnosisCode: requestDiagnosis.code,
     chiefComplaint: chiefComplaint.value,
   };
-  const requestedTypes: ClinicalResultRecommendationType[] = options.currentInformationMedication
-    ? ['medicine'] : resolveRequestedTreatmentTypes();
   if (resultChannel.value === 'voice') {
     console.info(`[VoiceDecision] 实际启动分支=[${requestedTypes.join(',') || '无'}]`);
   }
@@ -2043,6 +2079,19 @@ async function fetchAITreatment(
     endPreparation?.();
     const generationResults = await generateVoiceTreatmentRecommendations({
       timing: voiceTiming,
+      loadAuxiliaryCatalog: verifyAuxiliary ? async () => {
+        let catalog: MedicalItem[] = [];
+        try {
+          catalog = await medicalDataService.fetchAvailableExamLabItems({ force: true });
+          return catalog;
+        } finally {
+          if (isCurrentTreatmentRequest() && treatments.value.some(isExamOrLabTreatment)) {
+            treatments.value = reconcileAuxiliaryCatalogTreatments(treatments.value, catalog, {
+              includeRestricted: includesRestrictedAuxiliaryOrders(treatments.value),
+            });
+          }
+        }
+      } : undefined,
       ...baseParams,
       clinicalContext: options.currentInformationMedication
         ? currentMedicationClinicalContext.value : historyOfPresentIllness.value,
@@ -2403,7 +2452,10 @@ async function handleSupplementRegenerate(doctorSupplement: string): Promise<voi
         : previousSelectedDiagnosis ? [previousSelectedDiagnosis] : [],
       previousSelectedDiagnosis,
     );
-    treatments.value = previousTreatments;
+    const restored = resultChannel.value === 'voice' && previousTreatments.some(isExamOrLabTreatment)
+      ? await restoreAuxiliaryBindings(previousTreatments, currentRun) : previousTreatments;
+    if (!currentRun()) return;
+    treatments.value = restored;
     lastTreatmentDiagnosisKey.value = previousTreatmentDiagnosisKey;
     autoTreatmentFetchAttemptKey.value = previousAutoTreatmentFetchAttemptKey;
     treatmentGenerationState.value = previousTreatmentGenerationState;
@@ -2578,16 +2630,20 @@ function applyIntentDiagnoses(result: ClinicalResultInput): void {
 async function applyIntentExplicitTreatments(
   result: ClinicalResultInput,
   preserveGenerated: boolean,
-  applicationSequence: number,
+  isCurrent: () => boolean,
 ): Promise<void> {
   const allowedIntentTreatments = getAllowedIntentTreatments(result);
   if (allowedIntentTreatments.length === 0) return;
   if (allowedIntentTreatments.some((item) => item.type === 'medicine')) {
     await fetchPharmacyOptions();
-    if (applicationSequence !== intentResultApplicationSequence) return;
+    if (!isCurrent()) return;
   }
 
-  const initialized = initTreatmentsFromIntent(allowedIntentTreatments);
+  let initialized = initTreatmentsFromIntent(allowedIntentTreatments);
+  if (resultChannel.value === 'voice' && props.intentSource === 'cache') {
+    initialized = await restoreAuxiliaryBindings(initialized, isCurrent);
+    if (!isCurrent()) return;
+  }
   const retainedManualKeys = new Set(
     preserveGenerated
       ? treatments.value
@@ -3402,36 +3458,68 @@ async function handleBatchWriteBack(): Promise<void> {
   const templateContextAtStart = voiceTemplateContext.value;
   const templateRequestAtStart = voiceTemplateDraft.request.value;
   const patientAtStart = patientAnchorId.value;
+  const chosen = new Set(writebackRecordFields.value.filter(row => row.selected).map(row => row.key));
+  const selectedForWriteback = filterWritebackTreatments(selectedTreatments.value);
+  const verifyAuxiliary = resultChannel.value === 'voice' && selectedForWriteback.some(isExamOrLabTreatment);
+  const catalogScope = verifyAuxiliary ? medicalDataService.getAvailableExamLabScopeKey() : null;
+  const sessionAtStart = getProgressiveIntentSessionKey();
+  const visitAtStart = getPatientContextVisitId(props.initialPatientData);
+  const isCurrentSubmission = () => !editorDisposed && patientAnchorId.value === patientAtStart
+    && getProgressiveIntentSessionKey() === sessionAtStart && getPatientContextVisitId(props.initialPatientData) === visitAtStart
+    && voiceTemplateContext.value === templateContextAtStart && voiceTemplateDraft.request.value === templateRequestAtStart
+    && (catalogScope === null || catalogScope === medicalDataService.getAvailableExamLabScopeKey());
   const selectedScope = {
     recordFields: [...writebackScope.value.recordFields],
     includeDiagnosis: writebackScope.value.includeDiagnosis,
     orderTypes: [...writebackScope.value.orderTypes],
   };
-  const chosen = new Set(writebackRecordFields.value.filter(row => row.selected).map(row => row.key));
-  const selectedChapters = templateScopeRows.value.filter(row => chosen.has(row.key));
-  const reviewedRecord: Partial<Record<OutpatientEmrRecordField, string>> = {};
-  for (const key of selectedScope.recordFields) {
-    reviewedRecord[key] = selectedChapters.map(row => row.projection[key]).filter(Boolean).join('\n');
-  }
-  if (voiceTemplateContext.value) voiceTemplateDraft.stopGenerationForWriteback();
-  else if (selectedScope.recordFields.includes('precautions')) syncPrecautionsToSelection();
   closeWritebackScope();
-  persistEditorSnapshotImmediate();
   submitting.value = true;
   clearLastFeedback();
 
   try {
-    const selectedForWriteback = filterWritebackTreatments(selectedTreatments.value);
+    if (templateContextAtStart) {
+      const selectedChapterIds = templateRecordSections.value.filter(chapter => chosen.has(templateChapterScopeKey(chapter.key)))
+        .map(chapter => chapter.key);
+      const error = await voiceTemplateDraft.prepareChapterWriteback(selectedChapterIds);
+      if (!isCurrentSubmission()) return;
+      if (error) {
+        showToast?.(error, 'warning');
+        return;
+      }
+    } else if (selectedScope.recordFields.includes('precautions')) {
+      syncPrecautionsToSelection();
+    }
+    // Chapter choices are frozen at the click. Their bound HIS fields may only now be available.
+    const selectedChapters = templateScopeRows.value.filter(row => chosen.has(row.key));
+    const reviewedRecord: Partial<Record<OutpatientEmrRecordField, string>> = {};
+    if (templateContextAtStart) {
+      selectedScope.recordFields = [...new Set(selectedChapters.flatMap(row => row.recordFields))];
+      for (const key of selectedScope.recordFields) {
+        reviewedRecord[key] = selectedChapters.map(row => row.projection[key]).filter(Boolean).join('\n');
+      }
+    }
+    persistEditorSnapshotImmediate();
+    const includeRestricted = includesRestrictedAuxiliaryOrders(treatments.value);
+    const refreshSubmissionCatalog = async () => {
+      const catalog = await medicalDataService.fetchAvailableExamLabItems({ force: true });
+      if (isCurrentSubmission()) {
+        // Preflight redirects missing-field edits to the original selected card.
+        // Remove withdrawn suggestions from the whole list while preserving valid editor references.
+        treatments.value = reconcileAuxiliaryCatalogTreatments(treatments.value, catalog, {
+          includeRestricted, preserveValidCards: true,
+        });
+      }
+      return catalog;
+    };
     const preflight = await runWritebackPreflight({
       includeDiagnosis: selectedScope.includeDiagnosis,
       treatments: selectedForWriteback,
+      getAvailableExamLabItems: verifyAuxiliary ? refreshSubmissionCatalog : undefined,
+      includeRestricted,
+      isCurrentSubmission,
     });
-    if (!preflight.ready) {
-      return;
-    }
-    if (patientAnchorId.value !== patientAtStart
-      || voiceTemplateContext.value !== templateContextAtStart
-      || voiceTemplateDraft.request.value !== templateRequestAtStart) return;
+    if (!isCurrentSubmission() || !preflight.ready) return;
     const { selected } = preflight;
 
     const diagList = selectedScope.includeDiagnosis ? buildDiagList() : [];
@@ -3656,11 +3744,13 @@ watch(
         applyIntentDiagnoses(result);
       }
 
-      if (!isStreaming || newSections.has('explicit_orders')) {
+      const restoringTreatments = Array.isArray(editorSnapshot?.treatments)
+        && canRestoreVoiceEditorSnapshot(editorSnapshot, props.intentSource, props.consultationRoundId);
+      if (!restoringTreatments && (!isStreaming || newSections.has('explicit_orders'))) {
         await applyIntentExplicitTreatments(
           result,
           applicationPlan.continuesStreamingSession,
-          applicationSequence,
+          isCurrentApplication,
         );
         if (applicationSequence !== intentResultApplicationSequence) return;
       }

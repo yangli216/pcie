@@ -4,7 +4,7 @@ import type {
   OutpatientEmrAnalysisRequest, OutpatientEmrTemplateField, OutpatientEmrTemplateParseResult,
   VoiceOutpatientEmrDocument, VoiceOutpatientEmrInitialDraft, VoiceOutpatientEmrStartContext,
 } from '../types';
-import { buildOutpatientEmrDocument, describeOutpatientEmrNarrative, isVoiceOutpatientEmrFieldPlaceholder, outpatientEmrChapterTextField, renderVoiceOutpatientEmrChapter } from './outpatientEmrNarrative';
+import { buildOutpatientEmrDocument, describeOutpatientEmrNarrative, isVoiceOutpatientEmrFieldPlaceholder, outpatientEmrChapterTextField, outpatientEmrPrecautionsControlValue, outpatientEmrPrecautionsEndings, renderVoiceOutpatientEmrChapter } from './outpatientEmrNarrative';
 import { buildOutpatientEmrFieldRules, buildOutpatientEmrPromptFields, isAdministrativeTemplateSlot, resolveOutpatientEmrFieldPromptProfiles } from './outpatientEmrPromptGenerator';
 import { parseOutpatientEmrTemplate, restoreOutpatientEmrTemplateFromSnapshot } from './outpatientEmrTemplate';
 import { isTemplateObject, readOutpatientEmrChapters } from './outpatientEmrTemplateDefinition';
@@ -156,13 +156,20 @@ export async function prepareVoiceOutpatientRecognitionTemplate(
 export function buildVoiceOutpatientEmrDocument(
   template: VoiceOutpatientRecognitionTemplate, fieldValues: Readonly<Record<string, string | null>> = {},
 ): VoiceOutpatientEmrDocument {
+  const displayValues = { ...fieldValues };
+  for (const chapter of template.chapters) {
+    for (const [id, ending] of outpatientEmrPrecautionsEndings(chapter.sections)) {
+      const value = displayValues[id];
+      if (typeof value === 'string') displayValues[id] = outpatientEmrPrecautionsControlValue(value, ending);
+    }
+  }
   return {
     ...template.identity, targetFieldIds: [...template.identity.targetFieldIds],
     chapters: template.chapters.map(chapter => ({
       chapterId: chapter.id, title: chapter.title,
       fieldIds: chapter.fields.map(slot => slot.field.id),
       editableFieldIds: chapter.fields.filter(slot => slot.editable).map(slot => slot.field.id),
-      text: renderVoiceOutpatientEmrChapter(chapter, fieldValues),
+      text: renderVoiceOutpatientEmrChapter(chapter, displayValues),
     })),
   };
 }

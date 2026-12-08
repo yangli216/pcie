@@ -445,6 +445,72 @@ export function renderOutpatientEmrNarrativeSections(
   return result;
 }
 
+/** Only a complete, literal sentence printed after a single advice control belongs to the template.
+ * Labels, units and text between two controls cannot identify a removable chapter ending. */
+export function outpatientEmrPrecautionsEndings(sections: readonly OutpatientEmrNarrativeSection[]): Map<string, string> {
+  const endings = new Map<string, string>();
+  for (const section of sections) {
+    for (const clause of section.clauses) {
+      const slots = clause.parts.filter((part): part is Slot => part.kind === 'field');
+      if (slots.length !== 1 || !/^[。！？!?]+$/u.test(clause.separator)) continue;
+      const [slot] = slots;
+      const field = slot.field;
+      if (field.recordField !== 'precautions' || field.dictionaryItems.length || !['text', 'textarea'].includes(field.type)) continue;
+      if (field.projectionMode !== 'direct' && !usesChapterTitle(field, section.title)) continue;
+      const suffix = clause.parts.slice(clause.parts.indexOf(slot) + 1)
+        .map(part => part.kind === 'text' ? part.text : '').join('');
+      if (suffix.trim()) endings.set(slot.field.id, suffix + clause.separator);
+    }
+  }
+  return endings;
+}
+
+/** Recover a control from generated or restored prose. An independently edited raw control bypasses
+ * this conversion. Remove at most the printed last sentence; preserve identical earlier instructions. */
+export function outpatientEmrPrecautionsControlValue(value: string, ending: string | undefined): string {
+  if (!ending || !value.endsWith(ending)) return value;
+  const body = value.slice(0, -ending.length);
+  // A matching phrase embedded in a clinical sentence may be qualified or negated by the doctor.
+  if (body && !/[\s。！？!?；;，,：:\d]$/u.test(body) && !/^\s/u.test(ending)) return value;
+  return body.trimEnd();
+}
+
+/** A chapter made entirely of one text control and its fixed final sentence can be edited losslessly. */
+export function outpatientEmrAdviceTextControl(sections: readonly OutpatientEmrNarrativeSection[]) {
+  if (sections.length !== 1) return;
+  const [section] = sections;
+  if (section.clauses.length !== 1 || section.fields.length !== 1) return;
+  const slot = section.clauses[0].parts[0];
+  if (slot?.kind !== 'field') return;
+  const ending = outpatientEmrPrecautionsEndings(sections).get(slot.field.id);
+  if (ending) return { field: slot.field, ending };
+}
+
+/** Locate the original printed sentence in a chapter the doctor edited, including additions after it. */
+export function reviewedOutpatientEmrAdviceValue(text: string, ending: string, previousValue?: string): string | undefined {
+  if (text.endsWith(ending) && outpatientEmrPrecautionsControlValue(text, ending) !== text) {
+    return text.slice(0, -ending.length);
+  }
+  const offset = text.indexOf(ending);
+  if (offset < 0) return text;
+  if (previousValue !== undefined) {
+    const previousChapter = previousValue + ending;
+    const start = text.indexOf(previousChapter);
+    if (previousValue && start >= 0 && text.indexOf(previousChapter, start + 1) < 0) {
+      const printed = start + previousValue.length;
+      return text.slice(0, printed) + text.slice(printed + ending.length);
+    }
+    // The doctor may have edited both sides of the one previously printed sentence.
+    const throughEnding = text.slice(0, offset + ending.length);
+    if (!previousValue.includes(ending) && text.indexOf(ending, offset + 1) < 0
+      && outpatientEmrPrecautionsControlValue(throughEnding, ending) !== throughEnding) {
+      return text.slice(0, offset) + text.slice(offset + ending.length);
+    }
+  }
+  // A sentence changed by the doctor may include the same phrase with a different meaning.
+  if (text.endsWith(ending)) return text;
+}
+
 /** A dictionary may legitimately contain a word also used in the paper as a hint. */
 export function isVoiceOutpatientEmrFieldPlaceholder(
   field: OutpatientEmrTemplateField, value: unknown, placeholder?: string,

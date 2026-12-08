@@ -244,6 +244,19 @@ describe('voice treatment branch concurrency', () => {
     vi.mocked(chatFast).mockResolvedValue('{"exams":[],"labTests":[]}');
   });
 
+  it('omits a withdrawn lab when a fresh voice catalog is empty despite an older reception catalog', async () => {
+    vi.mocked(medicalDataService.fetchAvailableExamLabItems).mockResolvedValue([labItem]);
+    const loadAuxiliaryCatalog = vi.fn().mockResolvedValue([]);
+    const results = await generateVoiceTreatmentRecommendations({
+      ...concurrentInput(vi.fn()), requestedTypes: ['lab_test'], loadAuxiliaryCatalog,
+    });
+
+    expect(loadAuxiliaryCatalog).toHaveBeenCalledTimes(1);
+    expect(medicalDataService.fetchAvailableExamLabItems).not.toHaveBeenCalled();
+    expect(chatFast).not.toHaveBeenCalled();
+    expect(results).toEqual([expect.objectContaining({ types: ['lab_test'], status: 'catalog_unavailable', items: [] })]);
+  });
+
   it('delivers medicine while the auxiliary catalog is pending and waits for auxiliary application', async () => {
     const catalog = deferred<MedicalItem[]>();
     const application = deferred<void>();

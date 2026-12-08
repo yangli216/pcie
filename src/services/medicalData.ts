@@ -617,6 +617,14 @@ class MedicalDataService {
     await this.ensureLocalCatalogsSynced(options);
   }
 
+  public getAvailableExamLabScopeKey(): string {
+    const adapter = getHisAdapter();
+    if (!adapter) return '';
+    const scope = adapter.getContextScope();
+    return JSON.stringify([scope.orgCode?.trim() || this.currentOrgCode || '',
+      scope.tenantId?.trim() || this.currentTenantId || '', adapter.getDefaultExecDeptId().trim()]);
+  }
+
   /**
    * 直接查询当前 PHIS 用户上下文可开立的检查/检验项目。
    * 不使用持久化目录；缓存键包含默认科室，并只在当前接诊生命周期内复用。
@@ -628,9 +636,7 @@ class MedicalDataService {
     }
     const scope = hisService.getContextScope();
     const orgCode = scope.orgCode?.trim() || this.currentOrgCode || '';
-    const tenantId = scope.tenantId?.trim() || this.currentTenantId || '';
-    const deptId = hisService.getDefaultExecDeptId().trim();
-    const cacheKey = `${orgCode}|${tenantId}|${deptId}`;
+    const cacheKey = this.getAvailableExamLabScopeKey();
     if (!options.force
       && this.availableExamLabCache?.key === cacheKey) {
       return [...this.availableExamLabCache.items];
@@ -642,13 +648,13 @@ class MedicalDataService {
     // 新接口失败时也不能回退到机构通用项目，否则会把“存在”误当成“当前可开立”。
     this.catalog.items = this.catalog.items.filter((item) => !isExamOrLabItem(item));
     this.availableExamLabCache = null;
-    const requestGeneration = this.availableExamLabGeneration;
+    const requestGeneration = ++this.availableExamLabGeneration;
     this.availableExamLabPromiseKey = cacheKey;
     const requestPromise = (async () => {
       const items = this.normalizeMedicalItems(
         await hisService.fetchInstitutionMedicalItemsCatalog(orgCode),
       ).filter(isExamOrLabItem);
-      if (requestGeneration !== this.availableExamLabGeneration) {
+      if (requestGeneration !== this.availableExamLabGeneration || cacheKey !== this.getAvailableExamLabScopeKey()) {
         return [];
       }
       this.catalog.items = [

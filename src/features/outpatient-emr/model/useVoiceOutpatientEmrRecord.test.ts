@@ -405,29 +405,122 @@ describe('useVoiceOutpatientEmrRecord', () => {
     expect(remounted.analysisErrorMessage.value).toBe('');
   });
 
-  it.each(['submit', 'new visit'] as const)('discards a late section remapping after %s', async action => {
+  it('keeps a selected chapter in scope while waiting for its latest mapping and skips unselected chapters', async () => {
+    const session = compoundHistoryContext();
+    const initialDraft = { ...firstVoiceDraft({ flag: '0', operation: '旧手术' }), targetFieldIds: session.template.targetFieldIds };
+    const stale = deferred<Record<string, string>>();
+    const latest = deferred<Record<string, string>>();
+    const analyzeFields = vi.fn().mockReturnValueOnce(stale.promise).mockReturnValueOnce(latest.promise);
+    const { controller } = setup({ analyzeFields }, { context: session, initialDraft });
+    await vi.waitFor(() => expect(controller.analysisStatus.value).toBe('ready'));
+    controller.updateChapterText('second', '曾行合成处置甲。');
+    await vi.waitFor(() => expect(analyzeFields).toHaveBeenCalledTimes(1));
+    const finished = vi.fn();
+    const prepare = controller.prepareChapterWriteback(['second']).then(finished);
+    await expect(controller.prepareChapterWriteback(['first'])).resolves.toBeUndefined();
+    expect(finished).not.toHaveBeenCalled();
+    expect(analyzeFields.mock.calls[0][0].signal.aborted).toBe(false);
+    expect(controller.chapterRows.value.find(row => row.key === 'second')).toMatchObject({ available: true, boundFieldIds: [] });
+    controller.updateChapterText('second', '曾行合成处置乙。');
+    await vi.waitFor(() => expect(analyzeFields).toHaveBeenCalledTimes(2));
+    stale.resolve({ operation: '合成处置甲' });
+    await nextTick();
+    expect(finished).not.toHaveBeenCalled();
+    latest.resolve({ operation: '合成处置乙' });
+    await prepare;
+    expect(finished).toHaveBeenCalledWith(undefined);
+    expect(controller.writebackFieldValues.value.operation).toBe('合成处置乙');
+  });
+
+  it('requires review if a selected measurement-only chapter cannot carry a new finding', async () => {
+    const session = context();
+    session.template.targetFieldIds = ['收缩压'];
+    session.template.templateHtml = '<section data-id="exam" data-article="体格检查" data-name="体格检查">收缩压：'
+      + '<span data-id="收缩压" data-name="收缩压" data-type="text" data-readonly="false"></span>mmHg。</section>';
+    session.template.templateDefinition = JSON.stringify([{ ID: 'exam', NAME: '体格检查', ARTICLE: '体格检查',
+      eles: [{ ID: '收缩压', NAME: '收缩压', TYPE: 'text', READONLY: false, VALUE: '', TEXT: '' }] }]);
+    const initialDraft = { ...firstVoiceDraft({ 收缩压: '115' }), targetFieldIds: session.template.targetFieldIds };
+    const analyzeFields = vi.fn().mockResolvedValue({ 收缩压: '120' });
+    const { controller } = setup({ analyzeFields }, { context: session, initialDraft });
+    await vi.waitFor(() => expect(controller.analysisStatus.value, controller.analysisErrorMessage.value).toBe('ready'));
+    controller.updateChapterText('exam', '收缩压：120mmHg。医生新增合成体征。');
+    await expect(controller.prepareChapterWriteback(['exam'])).resolves.toContain('对应模板字段');
+    expect(controller.chapterRows.value[0]).toMatchObject({ text: '收缩压：120mmHg。医生新增合成体征。', available: true });
+    await expect(controller.prepareChapterWriteback([])).resolves.toBeUndefined();
+    controller.updateChapterText('exam', '收缩压：120mmHg。');
+    await expect(controller.prepareChapterWriteback(['exam'])).resolves.toBeUndefined();
+    expect(analyzeFields).toHaveBeenCalledTimes(2);
+    expect(controller.writebackFieldValues.value).toEqual({ 收缩压: '120' });
+  });
+
+  it('writes the reviewed descriptive exam even when the model echoes stale prose and preserves a separately edited control', async () => {
+    const session = context();
+    const ids = ['收缩压', '其他体格检查'];
+    session.template.targetFieldIds = ids;
+    session.template.templateHtml = '<section data-id="exam" data-article="体格检查" data-name="体格检查">'
+      + ids.map(id => `<p><span data-id="${id}" data-name="${id}" data-type="text" data-readonly="false"></span></p>`).join('') + '</section>';
+    session.template.templateDefinition = JSON.stringify([{ ID: 'exam', NAME: '体格检查', ARTICLE: '体格检查',
+      eles: ids.map(id => ({ ID: id, NAME: id, TYPE: 'text', READONLY: false, VALUE: '', TEXT: '' })) }]);
+    const old = { 收缩压: '115', 其他体格检查: '双肺呼吸音清。' };
+    const initialDraft = { ...firstVoiceDraft(old), targetFieldIds: ids };
+    const analyzeFields = vi.fn().mockResolvedValue(old);
+    const { controller } = setup({ analyzeFields }, { context: session, initialDraft });
+    await vi.waitFor(() => expect(controller.analysisStatus.value).toBe('ready'));
+    const text = '收缩压115mmHg。神清，双肺呼吸音粗。四肢肌力正常。';
+    controller.updateChapterText('exam', text);
+    await expect(controller.prepareChapterWriteback(['exam'])).resolves.toBeUndefined();
+    expect(controller.writebackFieldValues.value).toEqual({ 收缩压: '115', 其他体格检查: '双肺呼吸音粗。四肢肌力正常。' });
+    expect(controller.chapterRows.value[0].text).toBe(text);
+    controller.updateChapterText('exam', '收缩压115mmHg。');
+    await expect(controller.prepareChapterWriteback(['exam'])).resolves.toBeUndefined();
+    const base = basePayload();
+    base.writebackScope.recordFields = ['physicalExam'];
+    const submitted = controller.buildConfirmedPayload(base, { physicalExam: '收缩压115mmHg。' }, {
+      ids: new Set(controller.chapterRows.value[0].boundFieldIds), directText: {},
+    });
+    expect(submitted?.fieldValues.其他体格检查).toBe('');
+    expect(submitted?.emrFieldValues.其他体格检查).toBe('');
+    controller.updateChapterField('其他体格检查', '医生单独确认的内容。');
+    controller.updateChapterText('exam', '收缩压115mmHg。合成的不同体征。');
+    await expect(controller.prepareChapterWriteback(['exam'])).resolves.toContain('对应模板字段');
+    expect(controller.writebackFieldValues.value.其他体格检查).toBe('医生单独确认的内容。');
+  });
+
+  it('releases a failed chapter mapping after a doctor binds the reviewed text to its matching control', async () => {
+    const session = compoundHistoryContext();
+    const initialDraft = { ...firstVoiceDraft({ flag: '0', operation: '旧值' }), targetFieldIds: session.template.targetFieldIds };
+    const analyzeFields = vi.fn().mockRejectedValue(new Error('合成映射失败'));
+    const { controller } = setup({ analyzeFields }, { context: session, initialDraft });
+    await vi.waitFor(() => expect(controller.canSubmit.value).toBe(true));
+    controller.updateChapterText('second', '曾行医生修订的处置。');
+    await expect(controller.prepareChapterWriteback(['second'])).resolves.toContain('合成映射失败');
+    controller.updateChapterField('operation', '医生修订的处置');
+    await expect(controller.prepareChapterWriteback(['second'])).resolves.toBeUndefined();
+    expect(controller.writebackFieldValues.value.operation).toBe('医生修订的处置');
+    expect(analyzeFields).toHaveBeenCalledOnce();
+  });
+
+  it('discards a late section remapping and releases its waiting submission when the visit changes', async () => {
     const session = compoundHistoryContext();
     const initialDraft = { ...firstVoiceDraft({ flag: '0', operation: '旧手术' }), targetFieldIds: session.template.targetFieldIds };
     const pending = deferred<Record<string, string>>();
     const analyzeFields = vi.fn().mockReturnValue(pending.promise);
     const { controller, options } = setup({ analyzeFields }, { context: session, initialDraft });
     await vi.waitFor(() => expect(controller.analysisStatus.value).toBe('ready'));
-    controller.updateReviewedRecordField('pastMedicalHistory', '手术史待核实。');
+    controller.updateChapterText('second', '手术史待核实。');
+    const prepare = controller.prepareChapterWriteback(['second']);
     await vi.waitFor(() => expect(analyzeFields).toHaveBeenCalledOnce());
-    expect(controller.fieldValues.value).toEqual({ flag: '', operation: '' });
-    if (action === 'submit') controller.stopGenerationForWriteback();
-    else options.patient.value = buildPatientContext({ payload: { idPi: 'SYN-OTHER', idVis: 'SYN-OTHER-VISIT' } });
+    expect(controller.fieldValues.value).toEqual({ flag: '否认', operation: '' });
+    options.patient.value = buildPatientContext({ payload: { idPi: 'SYN-OTHER', idVis: 'SYN-OTHER-VISIT' } });
     expect(analyzeFields.mock.calls[0][0].signal.aborted).toBe(true);
+    await expect(prepare).resolves.toContain('就诊或模板已变化');
     pending.resolve({ flag: '1', operation: '已过时手术' });
     await pending.promise;
     await nextTick();
     const base = basePayload();
     base.writebackScope.recordFields = ['pastMedicalHistory'];
     const confirmed = controller.buildConfirmedPayload(base, { pastMedicalHistory: '手术史待核实。' });
-    if (action === 'submit') {
-      expect(confirmed?.fieldValues).toEqual({});
-      expect(confirmed?.pastMedicalHistory).toBe('手术史待核实。');
-    } else expect(confirmed).toBeNull();
+    expect(confirmed).toBeNull();
   });
 
   it('uses the edited clinical sentences for selection and writeback while each HIS field keeps its own value', async () => {

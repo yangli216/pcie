@@ -1,6 +1,6 @@
 import type { VoiceTimingSession } from './voiceTimingTracker';
 import { chat, chatFast } from '@/services/llm';
-import { medicalDataService } from '@/services/medicalData';
+import { medicalDataService, type MedicalItem } from '@/services/medicalData';
 import { explicitlyRequestsRestrictedMedicalItem } from '@/services/medicalCatalogPolicy';
 import type { PharmacyOption } from '@/services/his';
 import { PROMPTS } from '@/prompts';
@@ -39,6 +39,7 @@ export interface VoiceTreatmentGenerationInput {
   pharmacies: PharmacyOption[];
   consultationId: string;
   normalize: (item: Partial<TreatmentRecommendation>) => TreatmentRecommendation;
+  loadAuxiliaryCatalog?: () => Promise<MedicalItem[]>;
   onMedicationPhase?: (phase: 'preparing' | 'assessing') => void | Promise<void>;
   onTaskResult?: (result: VoiceTreatmentGenerationTaskResult) => void | Promise<void>;
 }
@@ -267,7 +268,7 @@ export async function generateVoiceTreatmentRecommendations(
     if (auxiliaryTypes.length > 0) {
       const endCatalog = input.timing?.span('auxiliary_catalog');
       try {
-        auxiliaryItems = await medicalDataService.fetchAvailableExamLabItems();
+        auxiliaryItems = await (input.loadAuxiliaryCatalog?.() ?? medicalDataService.fetchAvailableExamLabItems());
       } catch (error) {
         auxiliaryCatalogError = error;
         console.warn('[VoiceTreatment] Failed to query available exam/lab items from PHIS', error);

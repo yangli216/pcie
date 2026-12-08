@@ -9,9 +9,11 @@ import { createApp, defineComponent, h, nextTick, ref, type App, type Ref } from
 import { createPinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
-  getVoiceConsultationCacheScope, persistVoiceConsultationCacheEntry, type VoiceEditorSnapshot,
+  getVoiceConsultationCacheScope, getVoiceConsultationEditorSnapshot, persistVoiceConsultationCacheEntry, type VoiceEditorSnapshot,
 } from '@features/voice-consultation/model/voiceConsultationCache';
 import { buildPatientContext } from '@/utils/patientContext';
+import { medicalDataService } from '@/services/medicalData';
+import type { TreatmentRecommendation } from '@/types/consultation';
 import * as regionalClient from '@/services/regionalClient';
 import { submitConsultationUserLog } from '@/services/consultationUserLog';
 import { audioRecorder } from '@/services/audioRecorder';
@@ -31,6 +33,8 @@ const host = vi.hoisted(() => ({
   received: [] as Array<Record<string, any>>,
   listeners: new Map<string, Set<(event: any) => void>>(),
   model: vi.fn(),
+  examLabCatalog: vi.fn(),
+  toast: vi.fn(),
   diagnosis: vi.fn(),
   regenerate: vi.fn(),
 }));
@@ -61,6 +65,8 @@ vi.mock('@tauri-apps/plugin-store', async original => {
 vi.mock('@/services/his', async original => ({
   ...await original<any>(),
   getHisAdapter: () => ({
+    fetchInstitutionMedicalItemsCatalog: host.examLabCatalog,
+    fetchMedicalItemDetail: async () => null,
     fetchFrequencyDictionary: async () => [{ key: 'BID', text: '每日两次', execCount: 2 }],
     fetchMedicineUsageDictionary: async () => [],
     fetchAvailablePharmacies: async () => [{ name: '合成药房', idSto: 'SYN-STORE', idDept: 'SYN-DEPT' }],
@@ -117,6 +123,9 @@ beforeEach(() => {
   clearVoiceOutpatientEmrRecordDraftCache();
   host.received.length = 0;
   host.listeners.clear();
+  host.toast.mockClear();
+  host.examLabCatalog.mockReset().mockResolvedValue([]);
+  medicalDataService.clearAvailableExamLabItems();
   host.diagnosis.mockReset().mockResolvedValue('[]');
   host.model.mockReset();
   host.regenerate.mockReset();
@@ -166,11 +175,11 @@ function templateContext(): VoiceOutpatientEmrStartContext {
   };
 }
 
-function fiveFieldTemplateContext(hiddenVitals: boolean): VoiceOutpatientEmrStartContext {
+function fiveFieldTemplateContext(hiddenVitals: boolean, vitalField = '体温'): VoiceOutpatientEmrStartContext {
   const context = templateContext();
   const extra = [
     { id: 'past', title: '既往史', fields: ['请输入既往史'] },
-    { id: 'exam', title: '体格检查', fields: ['体温', '其他体格检查'] },
+    { id: 'exam', title: '体格检查', fields: [vitalField, '其他体格检查'] },
     { id: 'notes', title: '注意事项及宣教', fields: ['注意事项文本'] },
   ];
   const definition = JSON.parse(context.template.templateDefinition);
@@ -187,13 +196,19 @@ function fiveFieldTemplateContext(hiddenVitals: boolean): VoiceOutpatientEmrStar
   const previous = persist.getMockImplementation()!;
   persist.mockImplementation(async input => {
     const receipt = syntheticReceipt(input);
-    receipt.fieldPolicy!.fieldVisibility = { 体温: !hiddenVitals };
+    receipt.fieldPolicy!.fieldVisibility = { [vitalField]: !hiddenVitals };
     receipt.fieldPolicy!.fields = receipt.fieldPolicy!.fields.map(rule => rule.fieldId === '体温'
       ? { ...rule, aiSuitable: false, promptSource: 'not_ai', resolvedPrompt: null, unmentionedDefault: null } : rule);
     return receipt;
   });
   onTestFinished(() => { persist.mockImplementation(previous); });
   return context;
+}
+
+function syntheticVoicePatient(visitId: string, gender: string) {
+  return buildPatientContext({ payload: {
+    patientId: 'SYN-VOICE-TPL-PATIENT', visitId, patientName: '合成患者', gender, ageText: '55岁',
+  } })!;
 }
 
 async function mountResult(
@@ -206,6 +221,8 @@ async function mountResult(
   factSuggestions: ClinicalResultInput['factSuggestions'] = [],
   options: {
     legacyCache?: boolean;
+    seedVoiceCache?: boolean;
+    reopenFromCache?: boolean;
     templateError?: string;
     fieldValues?: Record<string, string | null>;
     snapshotId?: string;
@@ -252,13 +269,11 @@ async function mountResult(
   const streamingIntent: ClinicalResultInput = {
     ...intent, voiceTemplateDraft: undefined, generation: { ...intent.generation!, status: 'streaming' },
   };
-  const patient = buildPatientContext({ payload: {
-    patientId: 'SYN-VOICE-TPL-PATIENT', visitId: context.visitId, patientName: '合成患者', gender: patientGender, ageText: '55岁',
-  } })!;
-  if (editorSnapshot) persistVoiceConsultationCacheEntry({
+  const patient = syntheticVoicePatient(context.visitId, patientGender);
+  if (editorSnapshot || options.seedVoiceCache) persistVoiceConsultationCacheEntry({
     consultationId: context.visitId, ownerScope: getVoiceConsultationCacheScope(patient),
     intentResult: intent, transcribedText: '合成同轮语音', savedAt: Date.now(),
-    editorSnapshot: { ...editorSnapshot, consultationRoundId: 'SYN-VOICE-TPL-ROUND' },
+    editorSnapshot: editorSnapshot && { ...editorSnapshot, consultationRoundId: 'SYN-VOICE-TPL-ROUND' },
   });
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -269,12 +284,12 @@ async function mountResult(
       initialPatientData: patient, intentResult: factsReady.value ? (options.failed?.value
         ? { ...intent, generation: { ...intent.generation!, status: 'error', message: '合成超时，已保留当前内容。' } }
         : options.streaming?.value ? streamingIntent : intent) : null,
-      intentSource: editorSnapshot || options.legacyCache || options.cachedChapterTexts ? 'cache' : 'llm', channel: 'voice',
+      intentSource: options.reopenFromCache || editorSnapshot || options.legacyCache || options.cachedChapterTexts ? 'cache' : 'llm', channel: 'voice',
       consultationRoundId: 'SYN-VOICE-TPL-ROUND', voiceOutpatientEmrContext: context, onClose: closed,
       onCancel: options.onCancel, onRetryGeneration: options.onRetryGeneration,
     }) }));
   app.use(createPinia());
-  app.provide('showToast', vi.fn());
+  app.provide('showToast', host.toast);
   app.mount(container);
   await settle();
   return closed;
@@ -363,7 +378,277 @@ async function feedback(requestId: string, consultationId = 'SYN-VOICE-TPL-VISIT
   await settle();
 }
 
+function catalogLab(id: string, name: string, lisCategory = 'SYN-LIS') {
+  return {
+    id, idSrv: id, code: id, name, naSrv: name, category: '检验', sdSrv: '41', idDeptExec: 'SYN-LAB-DEPT',
+    jsonField: JSON.stringify({ idLisCategory: lisCategory, fgCombination: '1' }),
+  };
+}
+
+function cachedLab(row: ReturnType<typeof catalogLab>): TreatmentRecommendation {
+  return { type: 'lab_test', sourceType: 'inferred', name: row.name, reason: '合成检验目的',
+    matchedItem: row, matchStatus: 'exact', selected: true, execDept: row.idDeptExec, insuranceType: '1' };
+}
+
 describe('voice result with an HIS outpatient template', () => {
+  it('reopens cached labs against current service IDs and writes only the surviving order with fresh metadata', async () => {
+    const context = templateContext();
+    const removed = catalogLab('SYN-OLD', '合成旧检验');
+    const retained = catalogLab('SYN-KEEP', '合成保留检验');
+    const draft = { fieldValues: { 主诉文本: '合成病历内容' } };
+    host.examLabCatalog.mockResolvedValue([removed, retained]);
+    await mountResult(context, ref(true), ref(false), [], { treatments: [cachedLab(removed), cachedLab(retained)] }, '女', [], draft);
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain(removed.name);
+      expect(container.textContent).toContain(retained.name);
+    });
+    app!.unmount();
+    app = undefined;
+    container.remove();
+    const cached = getVoiceConsultationEditorSnapshot(syntheticVoicePatient(context.visitId, '女'));
+    expect(cached?.treatments).toHaveLength(2);
+
+    const sameName = catalogLab('SYN-DIFFERENT', removed.name);
+    const current = catalogLab(retained.id, retained.name, 'SYN-CURRENT-LIS');
+    host.examLabCatalog.mockResolvedValue([sameName, current]);
+    const beforeReopen = host.examLabCatalog.mock.calls.length;
+    await mountResult(context, ref(true), ref(false), [], undefined, '女', [], { ...draft, reopenFromCache: true });
+    await vi.waitFor(() => {
+      expect(host.examLabCatalog.mock.calls.length).toBeGreaterThan(beforeReopen);
+      expect(container.textContent).not.toContain(removed.name);
+      expect(container.textContent).toContain(retained.name);
+      expect(recordText('主诉')).toBe(draft.fieldValues.主诉文本);
+      expect(submit().disabled).toBe(false);
+    });
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0]).toMatchObject({
+      fieldValues: draft.fieldValues, diagList: [expect.objectContaining({ naDiag: '急性上呼吸道感染' })],
+      orderList: [expect.objectContaining({ idSrv: current.id, naSrv: current.name, jsonField: current.jsonField })],
+    });
+  });
+
+  it.each(['removed', 'offline'] as const)('stops writeback when a selected lab becomes %s after the page opened', async failure => {
+    const context = templateContext();
+    const lab = catalogLab('SYN-LAB', '合成已选检验');
+    const unselected = catalogLab('SYN-UNSELECTED', '合成未勾选的自动推荐检验');
+    const treatments = [cachedLab(lab), { ...cachedLab(unselected), selected: false }];
+    host.examLabCatalog.mockResolvedValue([lab, unselected]);
+    await mountResult(context, ref(true), ref(false), [], { treatments }, '女', [], {
+      fieldValues: { 主诉文本: '医生保留的主诉' },
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector(`button[aria-label="将${lab.name}移出方案"]`)?.getAttribute('aria-pressed')).toBe('true');
+      expect(container.querySelector(`button[aria-label="将${unselected.name}纳入方案"]`)?.getAttribute('aria-pressed')).toBe('false');
+      expect(submit().disabled).toBe(false);
+    });
+    const beforeSubmit = host.examLabCatalog.mock.calls.length;
+    if (failure === 'removed') host.examLabCatalog.mockResolvedValue([catalogLab('SYN-NEW-ID', lab.name)]);
+    else host.examLabCatalog.mockRejectedValue(new Error('合成目录不可用'));
+    host.toast.mockClear();
+    submit().click();
+    await vi.waitFor(() => {
+      expect(host.examLabCatalog.mock.calls.length).toBeGreaterThan(beforeSubmit);
+      expect(host.toast).toHaveBeenCalled();
+      expect(submit().disabled).toBe(false);
+    });
+    expect(host.received).toHaveLength(0);
+    expect(recordText('主诉')).toBe('医生保留的主诉');
+    if (failure === 'removed') {
+      expect(container.querySelector('.vcn-treatment-item')).toBeNull();
+      expect(container.textContent).not.toContain(unselected.name);
+      expect(host.toast).toHaveBeenCalledWith(expect.stringContaining('当前不可开立'), 'warning');
+    } else {
+      const labButton = container.querySelector(`button[aria-label="将${lab.name}移出方案"]`);
+      expect(labButton?.getAttribute('aria-pressed')).toBe('true');
+      expect(host.toast).toHaveBeenCalledWith(expect.stringContaining('目录暂不可用'), 'warning');
+      host.examLabCatalog.mockResolvedValue([lab, unselected]);
+      submit().click();
+      await vi.waitFor(() => expect(host.received).toHaveLength(1));
+      expect(host.received[0]).toMatchObject({ fieldValues: { 主诉文本: '医生保留的主诉' },
+        orderList: [expect.objectContaining({ idSrv: lab.id })] });
+    }
+  });
+
+  it('writes a record-only selection without querying the lab catalog again', async () => {
+    const context = templateContext();
+    const lab = catalogLab('SYN-LAB', '合成未回写检验');
+    host.examLabCatalog.mockResolvedValue([lab]);
+    let allowTemplate!: () => void;
+    const templateGate = new Promise<void>(resolve => { allowTemplate = resolve; });
+    const resolveSnapshot = vi.mocked(snapshots.resolveOutpatientEmrTemplateSnapshot);
+    const resolveNormally = resolveSnapshot.getMockImplementation()!;
+    resolveSnapshot.mockImplementationOnce(async input => {
+      await templateGate;
+      return resolveNormally(input);
+    });
+    await mountResult(context, ref(true), ref(false), [], { treatments: [cachedLab(lab)] }, '女', [], {
+      fieldValues: { 主诉文本: '医生单独回写的主诉' },
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain(lab.name));
+    container.querySelector<HTMLButtonElement>('.writeback-scope-trigger')!.click();
+    await nextTick();
+    const labels = ['检查、检验与处置', '诊断'];
+    const scopeOption = (label: string) => [...container.querySelectorAll<HTMLButtonElement>('.writeback-scope-check-row')]
+      .find(button => button.querySelector('strong')?.textContent === label)!;
+    for (const label of labels) {
+      const row = scopeOption(label);
+      expect(row.getAttribute('aria-checked')).toBe('true');
+      expect(row.disabled).toBe(false);
+      row.click();
+      await nextTick();
+      expect(row.getAttribute('aria-checked')).toBe('false');
+    }
+    expect(submit().disabled).toBe(true);
+    allowTemplate();
+    await vi.waitFor(() => {
+      expect(recordText('主诉')).toBe('医生单独回写的主诉');
+      expect(scopeOption('门诊病历').disabled).toBe(false);
+    });
+    for (const label of labels) expect(scopeOption(label).getAttribute('aria-checked')).toBe('false');
+    // The clinician customized the scope before the template arrived. Newly available chapters require a choice.
+    expect(scopeOption('门诊病历').getAttribute('aria-checked')).toBe('false');
+    scopeOption('门诊病历').click();
+    await nextTick();
+    expect(scopeOption('门诊病历').getAttribute('aria-checked')).toBe('true');
+    expect(submit().disabled).toBe(false);
+    host.examLabCatalog.mockClear().mockRejectedValue(new Error('合成目录不可用'));
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.examLabCatalog).not.toHaveBeenCalled();
+    expect(host.received[0]).toMatchObject({ fieldValues: { 主诉文本: '医生单独回写的主诉' }, orderList: [],
+      writebackScope: { includeDiagnosis: false, orderTypes: [] } });
+  });
+
+  it.each(['collapse', 'success'] as const)('restores the doctor-reviewed paragraphs and template controls after %s', async mode => {
+    const context = fiveFieldTemplateContext(false);
+    const fixed = '本科门诊密切随访。';
+    context.template.templateHtml = context.template.templateHtml.replace(/<\/section>$/u, fixed + '</section>');
+    const initial = {
+      record: { precautions: '休息两天。' },
+      fieldValues: { 主诉文本: '咳嗽三天', 现病史文本: '受凉后咳嗽。', 注意事项文本: mode === 'success' ? '' : '休息两天。' + fixed },
+      chapters: [{ chapterId: 'notes', title: '注意事项及宣教', fieldIds: ['注意事项文本'] }],
+    };
+    const closed = await mountResult(context, ref(true), ref(false), [], undefined, '女', [], { ...initial, seedVoiceCache: true });
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    const advice = recordText('注意事项及宣教');
+    expect(advice.endsWith('休息两天。' + fixed)).toBe(true);
+    expect(advice.split(fixed)).toHaveLength(2);
+    const reviewed = {
+      主诉文本: '咳嗽四天', 现病史文本: '受凉后咳嗽，今日缓解。',
+      注意事项文本: advice.slice(0, -fixed.length) + '按约复诊。',
+    };
+    await editField('主诉', reviewed.主诉文本);
+    await editField('现病史', reviewed.现病史文本);
+    await editField('注意事项及宣教', reviewed.注意事项文本 + fixed);
+
+    if (mode === 'success') {
+      submit().click();
+      await vi.waitFor(() => expect(host.received).toHaveLength(1));
+      expect(host.received[0].fieldValues).toMatchObject(reviewed);
+      await feedback(context.template.requestId, context.visitId);
+      expect(closed).toHaveBeenCalledOnce();
+    }
+    app!.unmount();
+    app = undefined;
+    container.remove();
+    const snapshot = getVoiceConsultationEditorSnapshot(syntheticVoicePatient(context.visitId, '女'));
+    expect(snapshot?.templateReview).toMatchObject({
+      visitId: context.visitId,
+      requestId: context.template.requestId,
+      chapters: expect.arrayContaining([
+        expect.objectContaining({ chapterId: 'article-chief', text: reviewed.主诉文本 }),
+        expect.objectContaining({ chapterId: 'article-history', text: reviewed.现病史文本 }),
+        expect.objectContaining({ chapterId: 'notes', text: reviewed.注意事项文本 + fixed }),
+      ]),
+    });
+
+    await mountResult(context, ref(true), ref(false), [], undefined, '女', [], { ...initial, reopenFromCache: true });
+    await vi.waitFor(() => {
+      expect(recordText('主诉')).toBe(reviewed.主诉文本);
+      expect(recordText('现病史')).toBe(reviewed.现病史文本);
+      expect(recordText('注意事项及宣教')).toBe(reviewed.注意事项文本 + fixed);
+      expect(submit().disabled).toBe(false);
+    });
+    submit().click();
+    const expectedWrites = mode === 'success' ? 2 : 1;
+    await vi.waitFor(() => expect(host.received).toHaveLength(expectedWrites));
+    const result = host.received[expectedWrites - 1];
+    expect(result.requestId).toBe(context.template.requestId);
+    expect(result.fieldValues).toMatchObject(reviewed);
+    expect(result.emrFieldValues).toMatchObject(reviewed);
+  });
+
+  it('reopens a legacy advice paragraph with one template ending and writes only the control body', async () => {
+    const context = fiveFieldTemplateContext(false);
+    const fixed = '本科门诊密切随访。';
+    context.template.templateHtml = context.template.templateHtml.replace(/<\/section>$/u, fixed + '</section>');
+    const body = '请携记录复诊。';
+    await mountResult(context, ref(true), ref(false), [], { precautions: body + fixed }, '女', [], {
+      fieldValues: { 主诉文本: '咳嗽', 注意事项文本: '' },
+      chapters: [{ chapterId: 'notes', title: '注意事项及宣教', fieldIds: ['注意事项文本'] }],
+    });
+    await vi.waitFor(() => expect(recordText('注意事项及宣教')).toBe(body + fixed));
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0].fieldValues.注意事项文本).toBe(body);
+    expect(host.received[0].emrFieldValues.注意事项文本).toBe(body);
+  });
+
+  it.each(['mapped', 'failed', 'empty', 'measurement-only'] as const)('waits for the selected examination revision before writing (%s)', async outcome => {
+    const context = fiveFieldTemplateContext(false, '收缩压');
+    const initial = { 主诉文本: '咳嗽', 收缩压: '120', ...(outcome === 'measurement-only' ? {} : { 其他体格检查: '双肺呼吸音清。' }) };
+    if (outcome === 'measurement-only') {
+      context.template.targetFieldIds = context.template.targetFieldIds.filter(id => id !== '其他体格检查');
+    }
+    await mountResult(context, ref(true), ref(false), [], undefined, '女', [], { fieldValues: initial });
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    let finish!: (value: string) => void;
+    let fail!: (reason: Error) => void;
+    host.model.mockImplementation(() => new Promise<string>((resolve, reject) => { finish = resolve; fail = reject; }));
+    const revised = '收缩压128mmHg，双肺呼吸音粗。';
+    await editField('体格检查', revised);
+    submit().click();
+    await vi.waitFor(() => expect(host.model).toHaveBeenCalledOnce());
+    await settle();
+    expect(host.received).toEqual([]);
+    if (outcome === 'mapped') {
+      finish(JSON.stringify({ 收缩压: '128', 其他体格检查: '双肺呼吸音粗。' }));
+      await vi.waitFor(() => expect(host.received).toHaveLength(1));
+      const result = host.received[0];
+      for (const values of [result.fieldValues, result.emrFieldValues]) {
+        expect(values).toMatchObject({ 收缩压: '128', 其他体格检查: '双肺呼吸音粗。' });
+      }
+      expect(result.outpatientRecord.physicalExam).toContain('双肺呼吸音粗');
+      return;
+    }
+    if (outcome === 'failed') fail(new Error('合成映射失败'));
+    else finish(JSON.stringify(outcome === 'measurement-only' ? { 收缩压: '128' } : { 收缩压: '', 其他体格检查: '' }));
+    await vi.waitFor(() => {
+      const message = [container.querySelector('[role="alert"]')?.textContent, ...host.toast.mock.calls.map(call => call[0])].join(' ');
+      expect(message).toMatch(/核对|映射|修订|承载/);
+      expect(recordText('体格检查')).toBe(revised);
+    });
+    expect(host.received).toHaveLength(0);
+    const trigger = container.querySelector<HTMLButtonElement>('.writeback-scope-trigger')!;
+    if (trigger.getAttribute('aria-expanded') !== 'true') trigger.click();
+    await nextTick();
+    const row = [...container.querySelectorAll<HTMLButtonElement>('.writeback-scope-check-row.is-field')]
+      .find(button => button.textContent?.includes('体格检查'))!;
+    expect(row.getAttribute('aria-checked')).toBe('true');
+    row.click();
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    const result = host.received[0];
+    expect(result.fieldValues.主诉文本).toBe(initial.主诉文本);
+    for (const values of [result.fieldValues, result.emrFieldValues]) {
+      expect(values).not.toHaveProperty('收缩压');
+      expect(values).not.toHaveProperty('其他体格检查');
+    }
+    expect(result.writebackScope.recordFields).not.toContain('physicalExam');
+  });
+
   it('allows abandonment while generating without waiting for user-log upload', async () => {
     const onCancel = vi.fn();
     await mountResult(templateContext(), ref(true), ref(false), [], undefined, '男', [], { streaming: ref(true), onCancel });

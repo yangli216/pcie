@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { MedicalItem } from '@/services/medicalData';
 import type { TreatmentRecommendation } from '@/types/consultation';
 
 vi.mock('@/services/medicalData', () => ({
@@ -7,7 +8,9 @@ vi.mock('@/services/medicalData', () => ({
 
 import {
   buildInstitutionAuxiliaryCatalogContext,
+  findAvailableAuxiliaryCatalogItem,
   mapAuxiliaryCatalogRecommendations,
+  reconcileAuxiliaryCatalogTreatments,
 } from './institutionAuxiliaryCatalog';
 
 const normalize = (item: Partial<TreatmentRecommendation>) => item as TreatmentRecommendation;
@@ -110,5 +113,90 @@ describe('institutionAuxiliaryCatalog', () => {
     ], ['lab_test']);
 
     expect(restrictedContext.entries.map((entry) => entry.item.id)).toEqual(['general']);
+  });
+});
+
+describe('reconciling voice results with the current PHIS catalog', () => {
+  const current: MedicalItem = {
+    id: 'LAB-A', code: 'CLI-NEW', idSrv: 'SRV-A', name: '合成检验（新名称）', category: '检验',
+    idDeptExec: 'DEPT-NEW', jsonField: '{"idLisCategory":"LIS-NEW"}', raw: { vendorField: 'current' },
+  };
+  const cached: TreatmentRecommendation = {
+    type: 'lab_test', name: '合成检验', reason: '合成依据', sourceType: 'inferred', selected: true,
+    matchStatus: 'exact', execDept: 'DEPT-OLD', remark: '医生备注',
+    matchedItem: { id: current.id, code: 'CLI-OLD', idSrv: 'SRV-A', idDeptExec: 'DEPT-OLD',
+      jsonField: '{"idLisCategory":"LIS-OLD"}', raw: { __detailLoaded: true, obsolete: true } },
+  };
+
+  it('refreshes the catalog binding and defaults by stable ID and preserves the reviewed choices', () => {
+    const medicine: TreatmentRecommendation = { type: 'medicine', name: '合成药物', reason: '', selected: true };
+    const result = reconcileAuxiliaryCatalogTreatments([medicine, cached], [current]);
+    expect(result[0]).toBe(medicine);
+    expect(result[1]).toMatchObject({
+      selected: true, name: current.name, originalName: cached.name, execDept: current.idDeptExec, remark: '医生备注',
+      matchedItem: { id: 'LAB-A', code: current.code, jsonField: current.jsonField, raw: current.raw },
+    });
+    expect(result[1].matchedItem.raw).toEqual({ vendorField: 'current' });
+    expect(cached.matchedItem.code).toBe('CLI-OLD');
+    const [chosenDept, clearedDept] = reconcileAuxiliaryCatalogTreatments([
+      { ...cached, execDept: 'DOCTOR-CHOICE' }, { ...cached, execDept: '', execDeptCleared: true },
+    ], [current]);
+    expect(chosenDept.execDept).toBe('DOCTOR-CHOICE');
+    expect(clearedDept.execDept).toBe('');
+  });
+
+  it('never substitutes a same-name row, a billing or service code, or another category', () => {
+    const candidates = [
+      { ...current, id: 'OTHER-ID', name: cached.name, code: 'CLI-OLD', idSrv: 'SRV-A' },
+      { ...current, category: '检查' },
+    ];
+    expect(findAvailableAuxiliaryCatalogItem(cached, candidates)).toBeUndefined();
+    expect(reconcileAuxiliaryCatalogTreatments([cached], candidates)).toEqual([]);
+    expect(findAvailableAuxiliaryCatalogItem({ ...cached, matchedItem: { code: current.id, idSrv: current.id } },
+      [current])).toBeUndefined();
+  });
+
+  it('updates an exam default part and keeps a separately selected part', () => {
+    const exam: MedicalItem = { ...current, category: '检查', idPart: 'PART-NEW' };
+    const saved: TreatmentRecommendation = { ...cached, type: 'exam', bodySiteId: 'PART-OLD',
+      matchedItem: { ...cached.matchedItem, idPart: 'PART-OLD' } };
+    const [updated, chosen] = reconcileAuxiliaryCatalogTreatments([
+      saved, { ...saved, bodySiteId: 'PART-CHOICE', bodySite: '医生选定部位' },
+    ], [exam]);
+    expect(updated.bodySiteId).toBe('PART-NEW');
+    expect(chosen).toMatchObject({ bodySiteId: 'PART-CHOICE', bodySite: '医生选定部位',
+      matchedItem: { idPart: 'PART-NEW' } });
+  });
+
+  it('retains the original spoken order as unmatched when its catalog row has been withdrawn', () => {
+    const explicit: TreatmentRecommendation = { ...cached, sourceType: 'explicit', originalName: '验个血',
+      evidenceText: '医生提出今天验个血', manualMatched: true, suggestedMatchItem: { id: 'OLDER-LAB' } };
+    const [restored] = reconcileAuxiliaryCatalogTreatments([cached, explicit], []);
+    expect(restored).toMatchObject({ sourceType: 'explicit', name: '验个血', evidenceText: explicit.evidenceText,
+      remark: '医生备注', matchStatus: 'unmatched', manualMatched: false, selected: false, execDept: '',
+      matchedItem: undefined, suggestedMatchItem: undefined });
+    expect(explicit.selected).toBe(true);
+  });
+
+  it('keeps a probable spoken match available for confirmation only while its candidate is current', () => {
+    const explicit: TreatmentRecommendation = { ...cached, sourceType: 'explicit', matchedItem: undefined,
+      matchStatus: 'probable', suggestedMatchItem: cached.matchedItem, selected: false };
+    const [restored] = reconcileAuxiliaryCatalogTreatments([explicit], [current]);
+    expect(restored).toMatchObject({ selected: false, matchStatus: 'probable', matchedItem: undefined,
+      suggestedMatchItem: { id: current.id, code: current.code } });
+    expect(reconcileAuxiliaryCatalogTreatments([explicit], [])[0]).toMatchObject({ matchStatus: 'unmatched',
+      matchedItem: undefined, suggestedMatchItem: undefined });
+  });
+
+  it('honors restricted-program eligibility and explicit doctor decisions when restoring a current item', () => {
+    const restricted = { ...current, name: '合成检验（免费）', restricted: true };
+    const inferred = { ...cached, name: restricted.name };
+    expect(findAvailableAuxiliaryCatalogItem(inferred, [restricted])).toBeUndefined();
+    expect(findAvailableAuxiliaryCatalogItem(inferred, [restricted], { includeRestricted: true })).toBe(restricted);
+    expect(findAvailableAuxiliaryCatalogItem({ ...inferred, sourceType: 'explicit', originalName: '验血',
+      evidenceText: '医生提出免费专项检验' }, [restricted])).toBe(restricted);
+    expect(findAvailableAuxiliaryCatalogItem({ ...inferred, manualMatched: true }, [restricted])).toBe(restricted);
+    expect(findAvailableAuxiliaryCatalogItem({ ...inferred, sourceType: 'explicit', originalName: '验血',
+      evidenceText: '医生提出验血' }, [restricted])).toBeUndefined();
   });
 });

@@ -4,7 +4,13 @@ import {
   isRestrictedMedicalCatalogItem,
 } from '@/services/medicalCatalogPolicy';
 import type { TreatmentRecommendation } from '@/types/consultation';
-import { buildMedicalItemMatchedItem } from './recommendationHelpers';
+import { buildMedicalItemMatchedItem, type InstitutionAuxiliaryCatalogOptions } from './medicalItemMatchedItem';
+export type { InstitutionAuxiliaryCatalogOptions } from './medicalItemMatchedItem';
+export {
+  findAvailableAuxiliaryCatalogItem,
+  rebindAuxiliaryCatalogTreatment,
+  reconcileAuxiliaryCatalogTreatments,
+} from './medicalItemMatchedItem';
 
 export interface AuxiliaryCatalogEntry {
   ref: string;
@@ -31,10 +37,6 @@ export interface AuxiliaryCatalogRecommendationResponse {
   exams?: AuxiliaryCatalogRecommendationItem[];
   labTests?: AuxiliaryCatalogRecommendationItem[];
   unavailableNeeds?: string[];
-}
-
-export interface InstitutionAuxiliaryCatalogOptions {
-  includeRestricted?: boolean;
 }
 
 function isCombinationItem(item: MedicalItem): boolean {

@@ -3,6 +3,7 @@ import type { OutpatientEmrTemplateField } from '../types';
 import {
   collectOutpatientEmrStructuredEvidence,
   resolveOutpatientEmrStructuredFieldValues,
+  reviewedPhysicalExamDetailField, reviewedPhysicalExamDetailValue,
 } from './outpatientEmrStructuredProjection';
 
 function field(
@@ -39,6 +40,22 @@ const INFECTIOUS_HISTORY_ITEMS = [
 ];
 
 describe('outpatient EMR structured projection', () => {
+  it('uses a reviewed exam remainder only for the sole authorized general-exam textbox beside vital controls', () => {
+    const exam = (id: string): OutpatientEmrTemplateField => ({ ...field(id), recordField: 'physicalExam', type: 'text' });
+    const vital = exam('收缩压');
+    const detail = exam('其他体格检查');
+    const specialty = exam('腹部专科查体');
+    const mapped = { 收缩压: '115', 其他体格检查: '旧描述' };
+    const text = '收缩压115mmHg。神清，双肺呼吸音粗。';
+    expect(reviewedPhysicalExamDetailField([vital, detail])).toBe(detail);
+    expect(reviewedPhysicalExamDetailField([vital, detail, specialty])).toBeUndefined();
+    expect(reviewedPhysicalExamDetailValue(detail.id, text, mapped, true)).toBe('双肺呼吸音粗。');
+    expect(reviewedPhysicalExamDetailValue(detail.id, text, {}, true)).toBeUndefined();
+    expect(reviewedPhysicalExamDetailValue(detail.id, '收缩压115mmHg。', { 收缩压: '115' }, true)).toBe('');
+    expect(reviewedPhysicalExamDetailValue(detail.id, '收缩压115mmHg。', {}, true)).toBeUndefined();
+    expect(reviewedPhysicalExamDetailValue(detail.id, '收缩压115mmHg。', { 收缩压: '115' }, false)).toBeUndefined();
+  });
+
   it.each([
     ['hypertensionHistory', '高血压病史标志'],
     ['diabetesHistory', '糖尿病史标志'],

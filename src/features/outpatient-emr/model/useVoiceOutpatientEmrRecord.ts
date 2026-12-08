@@ -11,6 +11,8 @@ import {
   describeOutpatientEmrNarrative,
   parseOutpatientEmrNarrative,
   outpatientEmrChapterTextField,
+  outpatientEmrAdviceTextControl,
+  reviewedOutpatientEmrAdviceValue,
   isVoiceOutpatientEmrFieldPlaceholder,
   renderOutpatientEmrNarrativeSections,
   renderVoiceOutpatientEmrChapter,
@@ -18,6 +20,8 @@ import {
 import { isVoiceOutpatientEmrFieldBound } from '../lib/outpatientEmrDraftSource';
 import { resolveOutpatientEmrFinalDictionaryItem } from '../lib/outpatientEmrDictionary';
 import { patchVoiceRecordFieldEdit } from '../lib/voiceOutpatientEmrFieldEdit';
+import { reviewedPhysicalExamDetailField, reviewedPhysicalExamDetailValue } from '../lib/outpatientEmrStructuredProjection';
+import { extractPhysicalExamVitalValues, stripPhysicalExamStructuredNarrative } from '@features/clinical-result/physicalExamVitalTemplate';
 import { describeOutpatientTemplateReferences, getPreparedVoiceOutpatientTemplate, matchesVoiceOutpatientRecognitionTemplate } from '../lib/voiceOutpatientEmrRecognition';
 import { buildVoiceOutpatientEmrPatientInput } from '../lib/voiceOutpatientEmr';
 import {
@@ -43,6 +47,22 @@ import {
 } from './useOutpatientEmrAnalysis';
 import { useVoiceOutpatientEmrTemplateSource } from './useVoiceOutpatientEmrTemplateSource';
 import { useVoiceOutpatientEmrSupplements, type VoiceOutpatientEmrSupplements } from './useVoiceOutpatientEmrSupplements';
+
+function comparableChapterText(text: string): string {
+  return text.normalize('NFKC').replace(/[\s，,。；;：:！？!?]/gu, '');
+}
+
+function isReviewedExamRepresented(reviewed: string, rendered: string): boolean {
+  const measurements = extractPhysicalExamVitalValues(rendered);
+  const wanted = extractPhysicalExamVitalValues(reviewed);
+  if (Object.entries(wanted).some(([slot, value]) => measurements[slot as keyof typeof wanted] !== value)) return false;
+  const numbers: string[] = rendered.match(/\d+(?:\.\d+)?/gu) ?? [];
+  if ((reviewed.match(/\d+(?:\.\d+)?/gu) ?? []).some(value => !numbers.includes(value))) return false;
+  const findings = (text: string) => stripPhysicalExamStructuredNarrative(text).split(/[。，,；;！？!?\n]+/u)
+    .map(comparableChapterText).filter(Boolean);
+  const actual = new Set(findings(rendered));
+  return findings(reviewed).every(clause => actual.has(clause));
+}
 
 export interface VoiceOutpatientEmrRecordOptions {
   context: Ref<VoiceOutpatientEmrStartContext | null>;
@@ -97,7 +117,7 @@ export function useVoiceOutpatientEmrRecord(
   let appliedInitialDraft = '';
   let pendingReviewedEdits: { owner: VoiceOutpatientEmrStartContext; values: ReviewedVoiceSections } | null = null;
   const reviewedSections = shallowRef<ReviewedVoiceSections>({});
-  const sectionRuns = new Map<string, AbortController>();
+  const sectionRuns = new Map<string, { controller: AbortController; finished: Promise<void> }>();
   const sectionError = computed(() => Object.values(reviewedSections.value).find(edit => edit.error)?.error);
   const initialDraftKey = computed(() => JSON.stringify(options.initialDraft?.value ?? null));
   const currentRequest = computed<OutpatientEmrAnalysisRequest | null>(() => {
@@ -220,7 +240,7 @@ export function useVoiceOutpatientEmrRecord(
         reviewed: Boolean(edit && !edit.fieldEditOnly && !edit.supplement),
         displayFields: chapter.fields.map(slot => slot.field),
         hasHiddenFields: chapter.fields.some(slot => slot.field.visible === false),
-        sections: chapter.sections, available: boundFieldIds.length > 0 };
+        sections: chapter.sections, available: boundFieldIds.length > 0 || (reviewedText !== undefined && fieldIds.length > 0) };
     });
   });
 
@@ -385,7 +405,7 @@ export function useVoiceOutpatientEmrRecord(
       const targets = supplementTargets(row, values);
       if (!targets.length) continue;
       const key = chapterKey(row.key);
-      sectionRuns.get(key)?.abort();
+      sectionRuns.get(key)?.controller.abort();
       sectionRuns.delete(key);
       const leaves = Object.fromEntries(targets.map(field => [field.id, values[field.id]]));
       applySupplementPatch(targets, leaves);
@@ -440,7 +460,7 @@ export function useVoiceOutpatientEmrRecord(
   });
 
   function stopSectionRuns(): void {
-    for (const run of sectionRuns.values()) run.abort();
+    for (const run of sectionRuns.values()) run.controller.abort();
     sectionRuns.clear();
   }
 
@@ -448,7 +468,7 @@ export function useVoiceOutpatientEmrRecord(
     const edit = reviewedSections.value[key];
     const request = currentRequest.value;
     if (!edit || edit.fieldEditOnly || !request || !analysis.template.value) return false;
-    sectionRuns.get(key)?.abort();
+    sectionRuns.get(key)?.controller.abort();
     sectionRuns.delete(key);
     const chapter = edit.chapterId === undefined ? undefined : sourceChapters.value.find(item => item.id === edit.chapterId);
     if (edit.chapterId !== undefined && !chapter) return false;
@@ -476,22 +496,49 @@ export function useVoiceOutpatientEmrRecord(
       analysis.replaceReviewedSectionValues(editable, {}, true);
       return true;
     }
+    const advice = outpatientEmrAdviceTextControl(sections);
+    if (advice && fields.length === 1) {
+      if (!editable.some(field => field.id === advice.field.id)) return true;
+      const value = reviewedOutpatientEmrAdviceValue(edit.text, advice.ending, analysis.fieldValues.value[advice.field.id]);
+      if (value !== undefined) {
+        analysis.updateFieldValue(advice.field.id, value);
+        return true;
+      }
+      reviewedSections.value = { ...reviewedSections.value, [key]: { ...edit,
+        error: '修订中无法区分宣教控件与模板固定尾句，请核对该章正文。' } };
+      return false;
+    }
     for (const field of editable.filter(field => direct.includes(field))) analysis.updateFieldValue(field.id, edit.text);
     const targets = compound.filter(field => field.aiSuitable && !analysis.isIndividuallyEdited(field.id));
+    const detail = chapter && reviewedPhysicalExamDetailField(chapter.fields.map(slot => slot.field));
+    function applyMapping(writable: OutpatientEmrTemplateField[], values: Record<string, string | null>) {
+      const remainder = detail && writable.some(field => field.id === detail.id)
+        ? reviewedPhysicalExamDetailValue(detail.id, edit.text, values, edit.previousExamDetailId === detail.id) : undefined;
+      const mapped = detail && remainder !== undefined ? { ...values, [detail.id]: remainder } : values;
+      analysis.replaceReviewedSectionValues(writable, mapped);
+      if (detail && remainder === '') analysis.replaceReviewedSectionValues([detail], {}, true);
+      return mapped;
+    }
     if (!compound.some(field => !analysis.isIndividuallyEdited(field.id))) return true;
     if (samePolicy && (edit.values || (edit.error && mode !== 'retry'))) {
-      analysis.replaceReviewedSectionValues(targets, edit.values ?? {});
+      applyMapping(targets, edit.values ?? {});
       return !edit.error;
     }
-    // Remove superseded facts before starting the request. Early confirmation and
-    // failures may still submit the reviewed paragraph, but never its old leaves.
+    // Keep the reviewed paragraph visible while its old model values are replaced.
     analysis.replaceReviewedSectionValues(targets.filter(f => !['structured', 'his'].includes(analysis.fieldValueSources.value[f.id])), {});
-    reviewedSections.value = { ...reviewedSections.value, [key]: { chapterId: edit.chapterId, text: edit.text } };
+    reviewedSections.value = { ...reviewedSections.value, [key]: {
+      chapterId: edit.chapterId, text: edit.text, previousExamDetailId: edit.previousExamDetailId,
+    } };
     const run = new AbortController();
-    sectionRuns.set(key, run);
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    run.signal.addEventListener('abort', finish, { once: true });
+    const mapping = { controller: run, finished };
+    sectionRuns.set(key, mapping);
     try {
-      const refreshed = await analysis.refreshPolicyForModel(() => !run.signal.aborted && sectionRuns.get(key) === run);
-      if (!refreshed || run.signal.aborted) return false;
+      const refreshed = await analysis.refreshPolicyForModel(() => !run.signal.aborted && sectionRuns.get(key) === mapping);
+      if (run.signal.aborted) return false;
+      if (!refreshed) throw new Error('当前模板字段规则已变化，请重试。');
       const originalIds = new Set(fields.map(f => f.id));
       const allowed = refreshed.targetFields.filter(f => originalIds.has(f.id) && f.aiSuitable && !analysis.isIndividuallyEdited(f.id) && !direct.some(d => d.id === f.id));
       if (!allowed.length) return true;
@@ -508,23 +555,59 @@ export function useVoiceOutpatientEmrRecord(
           [request.patient?.name, request.patient?.idPi, request.visitId]),
         signal: run.signal,
       });
-      if (run.signal.aborted || sectionRuns.get(key) !== run
-        || refreshed.snapshotId !== analysis.template.value?.snapshotId
+      if (run.signal.aborted || sectionRuns.get(key) !== mapping) return false;
+      if (refreshed.snapshotId !== analysis.template.value?.snapshotId
         || refreshed.fieldPolicy?.revision !== analysis.template.value?.fieldPolicy?.revision
-        || refreshed.fieldPolicy?.ruleSetVersion !== analysis.template.value?.fieldPolicy?.ruleSetVersion) return false;
-      analysis.replaceReviewedSectionValues(allowed.filter(f => !analysis.isIndividuallyEdited(f.id)), result);
-      reviewedSections.value = { ...reviewedSections.value, [key]: { ...reviewedSections.value[key], values: result,
+        || refreshed.fieldPolicy?.ruleSetVersion !== analysis.template.value?.fieldPolicy?.ruleSetVersion) {
+        throw new Error('当前模板字段规则已变化，请重试。');
+      }
+      const writable = allowed.filter(field => !analysis.isIndividuallyEdited(field.id));
+      const mapped = applyMapping(writable, result);
+      reviewedSections.value = { ...reviewedSections.value, [key]: { ...reviewedSections.value[key], values: mapped,
         snapshotId: refreshed.snapshotId, policyRevision: refreshed.fieldPolicy?.revision, ruleSetVersion: refreshed.fieldPolicy?.ruleSetVersion } };
       return true;
     } catch (cause) {
-      if (run.signal.aborted || sectionRuns.get(key) !== run) return false;
+      if (run.signal.aborted || sectionRuns.get(key) !== mapping) return false;
       const reason = cause instanceof Error ? cause.message : String(cause);
       reviewedSections.value = { ...reviewedSections.value, [key]: { ...reviewedSections.value[key], snapshotId: analysis.template.value?.snapshotId, policyRevision: analysis.template.value?.fieldPolicy?.revision,
         ruleSetVersion: analysis.template.value?.fieldPolicy?.ruleSetVersion, error: '病历修订后的模板字段更新失败：' + reason } };
       return false;
     } finally {
-      if (sectionRuns.get(key) === run) sectionRuns.delete(key);
+      if (sectionRuns.get(key) === mapping) sectionRuns.delete(key);
+      run.signal.removeEventListener('abort', finish);
+      finish();
     }
+  }
+
+  async function prepareChapterWriteback(chapterIds: readonly string[]): Promise<string | undefined> {
+    const selected = new Set(chapterIds);
+    const sessionRevision = revision;
+    // A replacement edit aborts its predecessor. Wait for the current mapping for each selected chapter.
+    for (;;) {
+      const active = chapterIds.flatMap(id => sectionRuns.get(chapterKey(id))?.finished ?? []);
+      if (!active.length) break;
+      await Promise.all(active);
+      if (sessionRevision !== revision || !isCurrent.value) return '就诊或模板已变化，请重新核对回写内容。';
+    }
+    for (const row of chapterRows.value) {
+      if (!selected.has(row.key) || !row.reviewed) continue;
+      const edit = reviewedSections.value[chapterKey(row.key)];
+      if (edit.error) return `“${row.label}”${edit.error}。可重试或取消选择此章。`;
+      const fields = row.fields.filter(field => row.boundFieldIds.includes(field.id));
+      const advice = outpatientEmrAdviceTextControl(row.sections);
+      if (advice && fields.length === 1 && fields[0].id === advice.field.id && analysis.isIndividuallyEdited(advice.field.id)) continue;
+      const rendered = renderOutpatientEmrNarrativeSections(row.sections, boundValues.value).map(part => part.text).join('');
+      const mapped = fields.some(field => field.id === row.direct?.id || Boolean(edit.values?.[field.id]?.trim()));
+      const sameText = comparableChapterText(rendered) === comparableChapterText(edit.text);
+      const isExam = row.recordFields.length === 1 && row.recordFields[0] === 'physicalExam';
+      const represented = isExam
+        ? (mapped || fields.some(field => analysis.isIndividuallyEdited(field.id))) && isReviewedExamRepresented(edit.text, rendered)
+        : mapped;
+      if (!fields.length || (!sameText && !represented)) {
+        return `“${row.label}”的修订未能写入对应模板字段，请核对正文和模板回写字段，或取消选择此章。`;
+      }
+    }
+    analysis.stopGenerationForWriteback();
   }
 
   function saveSectionEdit(key: string, edit: ReviewedVoiceSections[string]): void {
@@ -544,8 +627,12 @@ export function useVoiceOutpatientEmrRecord(
   }
 
   function updateChapterText(id: string, text: string): void {
-    if (!chapterRows.value.some(row => row.key === id && row.fieldIds.length)) return;
-    saveSectionEdit(chapterKey(id), { chapterId: id, text });
+    const row = chapterRows.value.find(item => item.key === id && item.fieldIds.length);
+    if (!row) return;
+    const key = chapterKey(id);
+    const detail = reviewedPhysicalExamDetailField(row.displayFields);
+    const previousExamDetailId = detail && boundValues.value[detail.id]?.trim() ? detail.id : reviewedSections.value[key]?.previousExamDetailId;
+    saveSectionEdit(key, { chapterId: id, text, previousExamDetailId });
   }
 
   function updateChapterField(id: string, value: string): void {
@@ -566,9 +653,17 @@ export function useVoiceOutpatientEmrRecord(
     } else {
       text = patchVoiceRecordFieldEdit(row.text, section, oldValues, id, value);
     }
-    reviewedSections.value = { ...reviewedSections.value, [key]: {
-      ...edit, chapterId: row.key, text, fieldEditOnly: edit?.fieldEditOnly ?? !edit,
-    } };
+    let error = edit.error;
+    if (error) {
+      const rendered = renderOutpatientEmrNarrativeSections(row.sections, boundValues.value).map(part => part.text).join('');
+      // Editing the raw advice control establishes exactly which text belongs to the doctor.
+      if (outpatientEmrAdviceTextControl(row.sections)?.field.id === id) text = rendered;
+      if (comparableChapterText(text) === comparableChapterText(rendered)
+        || (row.recordFields.length === 1 && row.recordFields[0] === 'physicalExam' && isReviewedExamRepresented(text, rendered))) {
+        error = undefined;
+      }
+    }
+    reviewedSections.value = { ...reviewedSections.value, [key]: { ...edit, chapterId: row.key, text, error } };
 
   }
 
@@ -744,7 +839,7 @@ export function useVoiceOutpatientEmrRecord(
     previewSupplementRecord,
     applySupplementFields,
     updateReviewedRecordField,
-    stopGenerationForWriteback() { stopSectionRuns(); analysis.stopGenerationForWriteback(); },
+    prepareChapterWriteback,
     retry,
     buildConfirmedPayload,
     reset,

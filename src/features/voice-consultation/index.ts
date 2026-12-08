@@ -11,7 +11,7 @@ export {
   promoteOrdinaryVoiceSymptomWorkingDiagnosis,
 } from './lib/ordinaryVoiceDiagnosisGuard';
 export { useVoiceEditorSnapshotPersistence } from './model/useVoiceEditorSnapshotPersistence';
-export { restoreVoiceEditorSnapshot } from './model/voiceEditorSnapshotRestoration';
+export { canRestoreVoiceEditorSnapshot, restoreVoiceEditorSnapshot } from './model/voiceEditorSnapshotRestoration';
 export { useVoiceFeedbackActions } from './model/useVoiceFeedbackActions';
 export { useVoiceCatalogMatching } from './model/useVoiceCatalogMatching';
 export { useVoiceIntentRecognition } from './model/useVoiceIntentRecognition';

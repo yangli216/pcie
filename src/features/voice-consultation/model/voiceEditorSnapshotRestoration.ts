@@ -12,6 +12,14 @@ interface VoiceEditorSnapshotRestorationOptions {
   apply: (snapshot: VoiceEditorSnapshot, isCurrent: () => boolean) => Promise<void>;
 }
 
+export function canRestoreVoiceEditorSnapshot(
+  snapshot: VoiceEditorSnapshot | null, source: VoiceEditorSnapshotRestorationOptions['source'],
+  roundId: VoiceEditorSnapshotRestorationOptions['roundId'],
+): boolean {
+  return Boolean(snapshot && (source === 'cache'
+    || (source === 'llm' && roundId && snapshot.consultationRoundId === roundId)));
+}
+
 /** 普通语音恢复事务：仅同轮次重建或显式缓存入口可叠加编辑快照。 */
 export async function restoreVoiceEditorSnapshot(
   options: VoiceEditorSnapshotRestorationOptions,
@@ -20,11 +28,7 @@ export async function restoreVoiceEditorSnapshot(
   options.suppressed.value = true;
   try {
     const snapshot = options.snapshot;
-    if (snapshot && (
-      options.source === 'cache'
-      || (options.source === 'llm' && Boolean(options.roundId)
-        && snapshot.consultationRoundId === options.roundId)
-    )) {
+    if (snapshot && canRestoreVoiceEditorSnapshot(snapshot, options.source, options.roundId)) {
       await options.apply(snapshot, options.isCurrent);
     }
   } finally {

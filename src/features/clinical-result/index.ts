@@ -352,7 +352,10 @@ export type {
 
 export {
   buildInstitutionAuxiliaryCatalogContext,
+  findAvailableAuxiliaryCatalogItem,
   mapAuxiliaryCatalogRecommendations,
+  rebindAuxiliaryCatalogTreatment,
+  reconcileAuxiliaryCatalogTreatments,
 } from './institutionAuxiliaryCatalog';
 export type {
   AuxiliaryCatalogEntry,

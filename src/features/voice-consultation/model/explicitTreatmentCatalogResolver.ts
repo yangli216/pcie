@@ -38,13 +38,6 @@ interface ResolverResponseItem {
   reason?: string;
 }
 
-type CatalogIdentityItem = {
-  id: string;
-  name: string;
-  idSrv?: string;
-  code?: string;
-};
-
 export interface ExplicitTreatmentResolutionContext {
   transcript?: string;
   chiefComplaint?: string;
@@ -87,22 +80,6 @@ function requiresClinicalInference(
   return false;
 }
 
-function getCatalogIdentity(item: CatalogIdentityItem): string[] {
-  return [item.id, item.idSrv || '', item.code || '', item.name]
-    .map((value) => normalizeText(value).toLocaleLowerCase('zh-CN'))
-    .filter(Boolean);
-}
-
-function isCurrentAuxiliaryItem(
-  item: CatalogIdentityItem,
-  auxiliaryItems: MedicalItem[],
-): boolean {
-  const identities = new Set(getCatalogIdentity(item));
-  return auxiliaryItems.some((candidate) => (
-    getCatalogIdentity(candidate).some((identity) => identities.has(identity))
-  ));
-}
-
 function mapHintType(type: TreatmentHint['type']): TreatmentRecommendation['type'] {
   if (type === 'examination') return 'exam';
   if (type === 'labTest') return 'lab_test';
@@ -113,20 +90,14 @@ function collectCandidates(
   hint: TreatmentHint,
   type: TreatmentRecommendation['type'],
   useFullCatalog: boolean,
-  auxiliaryItems: MedicalItem[],
+  currentItems: ReadonlyMap<string, MedicalItem>,
 ): Array<MedicalItem | MedicineItem> {
   if (type === 'medicine') return medicalDataService.searchMedicines(hint.name, hint.aliases, 5);
-  if (type === 'exam') {
-    const candidates = useFullCatalog
-      ? auxiliaryItems.filter((item) => item.category === '检查')
-      : medicalDataService.searchExamItems(hint.name, hint.aliases, 5);
-    return candidates.filter((item) => isCurrentAuxiliaryItem(item, auxiliaryItems));
-  }
-  if (type === 'lab_test') {
-    const candidates = useFullCatalog
-      ? auxiliaryItems.filter((item) => item.category === '检验')
+  if (isAuxiliaryType(type)) {
+    if (useFullCatalog) return [...currentItems.values()];
+    const candidates = type === 'exam' ? medicalDataService.searchExamItems(hint.name, hint.aliases, 5)
       : medicalDataService.searchLabTestItems(hint.name, hint.aliases, 5);
-    return candidates.filter((item) => isCurrentAuxiliaryItem(item, auxiliaryItems));
+    return candidates.flatMap(item => currentItems.get(item.id) ?? []);
   }
   if (type === 'procedure') {
     return useFullCatalog
@@ -136,15 +107,17 @@ function collectCandidates(
   return [];
 }
 
-function filterRestrictedCandidates(
+function eligibleAuxiliaryItems(
   hint: TreatmentHint,
   type: TreatmentRecommendation['type'],
-  candidates: Array<MedicalItem | MedicineItem>,
-): Array<MedicalItem | MedicineItem> {
-  if (type !== 'exam' && type !== 'lab_test') return candidates;
+  items: readonly MedicalItem[],
+): Map<string, MedicalItem> {
+  if (!isAuxiliaryType(type)) return new Map();
+  const category = type === 'exam' ? '检查' : '检验';
   const explicitText = [hint.name, ...(hint.aliases || []), hint.evidenceText || '', hint.text || ''].join(' ');
-  if (explicitlyRequestsRestrictedMedicalItem(explicitText)) return candidates;
-  return candidates.filter((item) => !('spec' in item) && !isRestrictedMedicalCatalogItem(item));
+  const includeRestricted = explicitlyRequestsRestrictedMedicalItem(explicitText);
+  return new Map(items.filter(item => item.category === category && item.id.trim()
+    && (includeRestricted || !isRestrictedMedicalCatalogItem(item))).map(item => [item.id, item]));
 }
 
 function toMatchedItem(type: TreatmentRecommendation['type'], item: MedicalItem | MedicineItem) {
@@ -224,7 +197,7 @@ export async function resolveExplicitTreatmentCatalogHints(
   let auxiliaryItems: MedicalItem[] = [];
   if (hints.some((hint) => hint.type === 'examination' || hint.type === 'labTest')) {
     try {
-      auxiliaryItems = await medicalDataService.fetchAvailableExamLabItems();
+      auxiliaryItems = await medicalDataService.fetchAvailableExamLabItems({ force: true });
     } catch (error) {
       console.warn('[VoiceIntent] Failed to query available exam/lab items; keep manual confirmation fallback', error);
     }
@@ -234,15 +207,17 @@ export async function resolveExplicitTreatmentCatalogHints(
     const type = mapHintType(hint.type);
     const needsInference = requiresClinicalInference(hint, type);
     const assessment = assessTreatmentCatalogMatch(type, hint.name, hint.aliases, hint.spec);
-    const isCurrentMatch = !isAuxiliaryType(type)
-      || (assessment.matchedItem && isCurrentAuxiliaryItem(
-        assessment.matchedItem as CatalogIdentityItem,
-        auxiliaryItems,
-      ));
-    if (assessment.matchedItem && isCurrentMatch && !needsInference) {
+    const currentItems = eligibleAuxiliaryItems(hint, type, auxiliaryItems);
+    if (assessment.matchedItem && !needsInference) {
+      let matchedItem = assessment.matchedItem;
+      if (isAuxiliaryType(type)) {
+        const current = currentItems.get(matchedItem.id);
+        if (!current) return;
+        matchedItem = buildMedicalItemMatchedItem(current);
+      }
       results[index] = {
         ...results[index],
-        matchedItem: assessment.matchedItem,
+        matchedItem,
         matchStatus: assessment.matchStatus || 'exact',
         selected: false,
       };
@@ -250,11 +225,7 @@ export async function resolveExplicitTreatmentCatalogHints(
     }
     const useFullCatalog = needsInference
       || (assessment.matchStatus === 'unmatched' && type !== 'medicine');
-    const candidates = filterRestrictedCandidates(
-      hint,
-      type,
-      collectCandidates(hint, type, useFullCatalog, auxiliaryItems),
-    )
+    const candidates = collectCandidates(hint, type, useFullCatalog, currentItems)
       .map((item, candidateIndex) => ({ ref: `I${index}C${candidateIndex + 1}`, item }));
     if (candidates.length > 0) {
       tasks.push({ index, hint, type, candidates, requiresClinicalInference: needsInference });

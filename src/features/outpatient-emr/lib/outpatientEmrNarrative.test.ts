@@ -3,7 +3,12 @@ import { describe, expect, it } from 'vitest';
 import html from '@/test/template-parsing/fixtures/his-internal-medicine-template.html?raw';
 import definition from '@/test/template-parsing/fixtures/his-internal-medicine-template.json?raw';
 import { parseOutpatientEmrTemplate, restoreOutpatientEmrTemplateFromSnapshot } from './outpatientEmrTemplate';
-import { buildOutpatientEmrDocument, isVoiceOutpatientEmrFieldPlaceholder, outpatientEmrChapterTextField, renderVoiceOutpatientEmrChapter, describeOutpatientEmrNarrative, parseOutpatientEmrNarrative, renderOutpatientEmrNarrative, renderOutpatientEmrNarrativeSections } from './outpatientEmrNarrative';
+import {
+  buildOutpatientEmrDocument, describeOutpatientEmrNarrative, isVoiceOutpatientEmrFieldPlaceholder,
+  outpatientEmrAdviceTextControl, outpatientEmrChapterTextField, outpatientEmrPrecautionsControlValue,
+  parseOutpatientEmrNarrative, renderOutpatientEmrNarrative, renderOutpatientEmrNarrativeSections,
+  renderVoiceOutpatientEmrChapter, reviewedOutpatientEmrAdviceValue,
+} from './outpatientEmrNarrative';
 import type { OutpatientEmrTemplateField } from '../types';
 
 const ids = ['舒张压', '体温', '收缩压', '体格检查-精神', '胃纳', '痰声标志', '呕吐标志', '时间单位', '持续时间', '主诉文本'];
@@ -94,6 +99,26 @@ describe('outpatient clinical narrative', () => {
     expect(renderOutpatientEmrNarrative(section, { 注意事项文本: '合成指导。' }).map(part => part.text).join(''))
       .toBe('合成指导。本科随诊，告知若病情变化及时上级医院就诊。');
     expect(renderOutpatientEmrNarrative(section, {})).toEqual([]);
+  });
+
+  it('separates the printed advice sentence from the control and retains the doctor’s own words and numbers', () => {
+    const parsed = parseOutpatientEmrTemplate(html, definition, ['注意事项文本']);
+    const sections = parseOutpatientEmrNarrative(parsed.sanitizedHtml, parsed.targetFields);
+    const control = outpatientEmrAdviceTextControl(sections)!;
+    expect(control.field.id).toBe('注意事项文本');
+    const ending = '本科随诊，告知若病情变化及时上级医院就诊。';
+    expect(control.ending).toBe(ending);
+    const original = '1111按约复诊。';
+    expect(outpatientEmrPrecautionsControlValue(original + ending, ending)).toBe(original);
+    expect(outpatientEmrPrecautionsControlValue('医生未要求' + ending, ending)).toBe('医生未要求' + ending);
+    expect(outpatientEmrPrecautionsControlValue(original + ending + ending, ending)).toBe(original + ending);
+    expect(reviewedOutpatientEmrAdviceValue(original + ending + '333', ending, original)).toBe(original + '333');
+    expect(reviewedOutpatientEmrAdviceValue('改写123。' + ending + '333', ending, original)).toBe('改写123。333');
+    expect(reviewedOutpatientEmrAdviceValue(original + ending + ending, ending, original)).toBe(original + ending);
+    expect(reviewedOutpatientEmrAdviceValue('医生未要求' + ending, ending, original)).toBe('医生未要求' + ending);
+    expect(reviewedOutpatientEmrAdviceValue(ending, ending, original)).toBe('');
+    expect(reviewedOutpatientEmrAdviceValue('医生新增123', ending, original)).toBe('医生新增123');
+    expect(reviewedOutpatientEmrAdviceValue('前文改变。' + ending + '另一医嘱。' + ending + '333', ending, original)).toBeUndefined();
   });
 
   it('keeps leaf dictionary codes and renders their dictionary text in the sentence', () => {

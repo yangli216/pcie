@@ -40,6 +40,10 @@ describe('resolveExplicitTreatmentCatalogHints', () => {
   });
 
   it('uses the fast model to confirm a probable standard catalog candidate', async () => {
+    vi.mocked(medicalDataService.fetchAvailableExamLabItems).mockResolvedValue([
+      { id: 'lab-1', code: 'LIVE-CODE', name: '超敏C反应蛋白（本次目录）', category: '检验', jsonField: '{"idLisCategory":"LIVE-LIS"}' },
+      { id: 'other-id', code: 'L2', name: 'C反应蛋白', category: '检验' },
+    ]);
     vi.mocked(chatFast).mockResolvedValue(JSON.stringify([{
       index: 0,
       catalogRef: 'I0C1',
@@ -57,7 +61,9 @@ describe('resolveExplicitTreatmentCatalogHints', () => {
       sourceType: 'explicit',
     }], 'consultation-1');
 
-    expect(result[0].matchedItem?.id).toBe('lab-1');
+    expect(result[0].matchedItem).toMatchObject({
+      id: 'lab-1', code: 'LIVE-CODE', name: '超敏C反应蛋白（本次目录）', jsonField: '{"idLisCategory":"LIVE-LIS"}',
+    });
     expect(result[0]).toMatchObject({
       matchStatus: 'exact',
       selected: false,
@@ -66,7 +72,32 @@ describe('resolveExplicitTreatmentCatalogHints', () => {
       goalGroup: '感染与炎症评估',
     });
     expect(chatFast).toHaveBeenCalledTimes(1);
+    const request = vi.mocked(chatFast).mock.calls[0][0][1].content;
+    expect(request).toContain('I0C1|超敏C反应蛋白（本次目录）');
+    expect(request).not.toContain('I0C2');
   });
+
+  it.each(['changed ID', 'changed category', 'restricted', 'allowed', 'explicitly requested restriction'] as const)(
+    'checks an exact lab match against its current catalog row (%s)', async condition => {
+      const old = { id: 'old-id', code: 'SHARED-CODE', idSrv: 'SHARED-SERVICE', name: '合成检验', category: '检验' };
+      vi.mocked(medicalDataService.assessLabTestItemMatch).mockReturnValue({ status: 'exact', candidate: old, confidence: 1 });
+      const restricted = condition === 'restricted' || condition === 'explicitly requested restriction';
+      const current = { ...old, id: condition === 'changed ID' ? 'different-id' : old.id,
+        category: condition === 'changed category' ? '检查' : '检验', restricted, idDeptExec: 'LIVE-DEPT' };
+      vi.mocked(medicalDataService.fetchAvailableExamLabItems).mockResolvedValue([current]);
+      const evidenceText = condition === 'explicitly requested restriction' ? '医生明确提出免费专项检验' : '医生明确提出合成检验';
+      const [result] = await resolveExplicitTreatmentCatalogHints([{ type: 'labTest', name: old.name, evidenceText, sourceType: 'explicit' }]);
+      expect(medicalDataService.fetchAvailableExamLabItems).toHaveBeenCalledWith({ force: true });
+      expect(result).toMatchObject({ name: old.name, evidenceText, selected: false });
+      if (condition === 'allowed' || condition === 'explicitly requested restriction') {
+        expect(result.matchedItem).toMatchObject({ id: old.id, idDeptExec: 'LIVE-DEPT' });
+      } else {
+        expect(result.matchedItem).toBeNull();
+        expect(result.matchStatus).toBe('unmatched');
+      }
+      expect(chatFast).not.toHaveBeenCalled();
+    },
+  );
 
   it('uses the full clinical conversation to complete an ambiguous B-ultrasound order inside the live catalog', async () => {
     vi.mocked(medicalDataService.fetchAvailableExamLabItems).mockResolvedValue([
