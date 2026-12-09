@@ -70,6 +70,14 @@ function usesChapterTitle(field: OutpatientEmrTemplateField, title: string): boo
     && ownMeaning.recordField === chapterMeaning.recordField;
 }
 
+/** Numbered selector names identify the HIS control, while its configured meaning identifies the clinical item. */
+export function outpatientEmrReviewFieldTitle(field: OutpatientEmrTemplateField): string {
+  const name = field.name || field.id;
+  return field.dictionaryItems.length && /^(?:有无|是否|选择项?|选项|字段|select|field)[\s_-]*\d+$/iu.test(name)
+    ? field.generationRule?.meaning.trim() || name
+    : name;
+}
+
 /** Input instructions and equivalent narrative aliases name the control, not another clinical paragraph. */
 export function outpatientEmrChapterFieldTitle(field: OutpatientEmrTemplateField, title: string): string {
   return normalizeOutpatientEmrDisplayTitle(usesChapterTitle(field, title) ? title : field.name || title);

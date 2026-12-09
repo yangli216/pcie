@@ -1273,6 +1273,8 @@ Bridge 同步受理响应：
 
 白云当前按认证机构和 HIS 模板 ID 首次登记。每次就诊保留本次模板对原文、当前临床资料和写入白名单。已登记 ID 只读取后台配置；现场结构变化时，仅在内存对齐当前字段及其可写权限，不触发模板 AI 或版本登记。书写 Prompt 和字段设置由管理员维护。见[服务端首次登记契约](../pcie-server/API.md#emr-template-first-registration)。
 
+管理员批准纳入的历史字段沿用现有 parseResult.fields 及 fieldPolicy.fields 协议。各版分别使用本次 HTML 和定义中对应的控件，HIS 可写目标仍由 targetFieldIds 限定。字段的临床含义取自 meaning，选择项以本次字典编码和显示文本回写。读取管理配置、核对当前控件均不会登记新版本或触发模板 AI 分析。
+
 模板对约束：
 
 1. `templateHtml` 与 `templateDefinition` 都是非空原文，分别最多 1 MiB。它们代表同一套模板而非两种可选格式：HTML 是模板正式渲染器已经执行联动规则后的实例，负责真实布局、当前显示状态和当前显示值；JSON 是同一模板的结构定义，负责字段、字典、映射扩展和关系元数据。任一半缺失都直接拒绝。

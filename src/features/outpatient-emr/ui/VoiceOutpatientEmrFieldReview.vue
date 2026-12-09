@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { outpatientEmrReviewFieldTitle } from '../lib/outpatientEmrNarrative';
 import type { OutpatientEmrNarrativeSection } from '../lib/outpatientEmrNarrative';
 import type { OutpatientEmrFieldValueSource } from '../types';
 import VoiceOutpatientEmrRecord from './VoiceOutpatientEmrRecord.vue';
@@ -27,7 +28,7 @@ const groups = computed(() => props.chapters.map(chapter => ({
       <legend>{{ group.title }}</legend>
       <template v-for="field in group.fields" :key="field.id">
         <VoiceOutpatientEmrRecord presentation="form"
-          :title="field.name || field.id" :field="field" :value="values[field.id] ?? ''"
+          :title="outpatientEmrReviewFieldTitle(field)" :field="field" :value="values[field.id] ?? ''"
           :source="sources[field.id]" :conflict="conflicts.has(field.id)" :editable="editable"
           @update-field="(id, value) => emit('update-field', id, value)"
         />

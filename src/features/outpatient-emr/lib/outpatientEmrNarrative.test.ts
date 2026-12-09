@@ -180,10 +180,13 @@ describe('outpatient clinical narrative', () => {
 
 describe('the rendered HIS chapter document', () => {
   it('includes visible clinical sources from a new read-only chapter when a registered template is reused', () => {
-    const source = '<section data-id="custom" data-article="观察"><span data-id="note" data-type="text" data-readonly="false"></span></section>'
+    const source = '<section data-id="custom" data-article="观察"><span data-id="note" data-name="观察" data-type="text" data-readonly="false"></span></section>'
       + '<section data-id="labs" data-article="检验结果"><span data-id="result" data-name="检验值" data-type="text" data-readonly="true">合成渲染值</span>'
       + '<span data-id="hidden-result" data-type="text" hidden>合成隐藏值</span></section>';
-    const currentDefinition = JSON.stringify([{ ID: 'labs', eles: [{ ID: 'result', TEXT: '合成定义值' }] }]);
+    const currentDefinition = JSON.stringify([
+      { ID: 'custom', ARTICLE: '观察', eles: [{ ID: 'note', NAME: '观察', TYPE: 'text', READONLY: false }] },
+      { ID: 'labs', ARTICLE: '检验结果', eles: [{ ID: 'result', TEXT: '合成定义值' }] },
+    ]);
     const restored = restoreOutpatientEmrTemplateFromSnapshot(source, [customField('note', '观察')], ['note'], currentDefinition);
     const messages = buildOutpatientEmrPromptMessages({
       request: { templateId: 'synthetic', templateName: '合成模板', recordContext: {} },

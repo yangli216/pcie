@@ -2,7 +2,7 @@
 // Real result page, parser, model prompt/normalization, template editor and
 // merged writeback builder. Only native I/O, model and snapshot HTTP are Fake.
 import { OUTPATIENT_EMR_PROMPT_VERSION } from '@features/outpatient-emr/lib/outpatientEmrPromptGenerator';
-import { syntheticReceipt } from '@/test/template-parsing/outpatientFieldPolicyFixture';
+import { syntheticFieldPolicy, syntheticReceipt } from '@/test/template-parsing/outpatientFieldPolicyFixture';
 import policyWire from '@/test/template-parsing/fixtures/outpatient-field-policy-wire.json';
 import * as snapshots from '@features/outpatient-emr/api/outpatientEmrTemplateSnapshotService';
 import { createApp, defineComponent, h, nextTick, ref, type App, type Ref } from 'vue';
@@ -21,6 +21,7 @@ import { RealtimeSpeechService } from '@/services/aliyunSpeech';
 import { buildOutpatientRecord } from '@features/clinical-result/outpatientRecord';
 import type { ClinicalResultInput } from '@features/clinical-result/clinicalResultContract';
 import { buildVoiceOutpatientEmrDocument, prepareVoiceOutpatientRecognitionTemplate } from '@features/outpatient-emr/lib/voiceOutpatientEmrRecognition';
+import { parseOutpatientEmrTemplate } from '@features/outpatient-emr/lib/outpatientEmrTemplate';
 import { hashOutpatientEmrTemplate } from '@features/outpatient-emr/lib/outpatientEmrWriteback';
 import { clearVoiceOutpatientEmrRecordDraftCache } from '@features/outpatient-emr/lib/voiceOutpatientEmrDraftCache';
 import type { VoiceOutpatientEmrStartContext } from '@features/outpatient-emr/types';
@@ -1268,6 +1269,75 @@ describe('voice result with an HIS outpatient template', () => {
     expect(payload.emrFieldValues.肝炎史标志).toBe('0');
     expect(payload.emrFieldValues).not.toHaveProperty('结核史标志');
     expect(payload.templateMetadata.fields.map((field: { id: string }) => field.id)).toEqual(['肝炎史标志']);
+  });
+
+  it.each(['text', 'select'] as const)('uses only current %s controls after the administrator includes historical fields', async layout => {
+    const terms = ['类似发病史', '乙肝', '结核', '肺炎史', '哮喘史', '过敏性鼻炎史', '手术史、创伤史', '输血史', '药物过敏史'];
+    const ids = terms.map((_, index) => '有无' + (index + 1));
+    const dictionary = [{ TEXT: '有', VALUE: '1' }, { TEXT: '无', VALUE: '2' }];
+    function historySource(type: 'text' | 'select') {
+      const targetFieldIds = type === 'text' ? ['既往史全文'] : ids;
+      const leaves = targetFieldIds.map(id => ({ ID: id, NAME: id, TYPE: type, READONLY: false, TEXT: '', VALUE: '',
+        ...(type === 'select' ? { BINDINGDATA: dictionary } : {}) }));
+      const html = leaves.map((f, i) => `<span data-id="${f.ID}" data-name="${f.NAME}" data-type="${type}" data-readonly="false"></span>`
+        + (type === 'select' ? terms[i] : '')).join('，');
+      return { targetFieldIds, templateHtml: `<section data-id="past" data-name="既往史" data-article="既往史">${html}</section>`,
+        templateDefinition: JSON.stringify([{ ID: 'past', NAME: '既往史', ARTICLE: '既往史', eles: leaves }]) };
+    }
+    const baseline = historySource('text');
+    const selections = historySource('select');
+    const source = layout === 'text' ? baseline : selections;
+    const context = templateContext();
+    Object.assign(context.template, source);
+    const fields = [baseline, selections].flatMap(s => parseOutpatientEmrTemplate(s.templateHtml, s.templateDefinition, s.targetFieldIds).fields);
+    const policy = syntheticFieldPolicy(fields);
+    policy.fields.forEach(rule => {
+      rule.meaning = terms[ids.indexOf(rule.fieldId)] ?? '既往史全文';
+      rule.resolvedPrompt = '人工维护：' + rule.meaning;
+      rule.promptSource = 'custom';
+    });
+    const resolve = vi.mocked(snapshots.resolveOutpatientEmrTemplateSnapshot);
+    const previous = resolve.getMockImplementation()!;
+    resolve.mockResolvedValue({ schemaVersion: 'outpatient-emr-template-pair-resolution.v2', cacheHit: true, id: 'SYN-SNAPSHOT',
+      templateId: context.template.templateId, templateHash: await hashOutpatientEmrTemplate(baseline.templateHtml, baseline.templateDefinition),
+      receivedAt: 1, parseResult: { schemaVersion: 'outpatient-emr-template-pair.v1', fields }, fieldPolicy: policy });
+    onTestFinished(() => { resolve.mockImplementation(previous); });
+    const priorReads = resolve.mock.calls.length;
+    const priorRegistrations = vi.mocked(snapshots.persistOutpatientEmrTemplateSnapshot).mock.calls.length;
+    await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true);
+    const prepared = (await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true))!;
+    expect(resolve.mock.calls.length - priorReads).toBe(2);
+    expect(vi.mocked(snapshots.persistOutpatientEmrTemplateSnapshot).mock.calls.length - priorRegistrations).toBe(0);
+    expect(prepared.fields.map(field => field.id)).toEqual(source.targetFieldIds);
+    expect(prepared.chapters[0].fields.map(slot => slot.field.id)).toEqual(source.targetFieldIds);
+    expect(prepared.fieldRules).toContain('人工维护：' + (layout === 'text' ? '既往史全文' : '乙肝'));
+    const fieldValues = layout === 'text' ? { 既往史全文: '合成既往史' } : Object.fromEntries(ids.map(id => [id, null]));
+    await mountResult(context, ref(true), ref(false), [], undefined, '男', [], {
+      fieldValues, diagnoses: [], chapters: [{ chapterId: 'past', title: '既往史', fieldIds: source.targetFieldIds }],
+    });
+    if (layout === 'text') {
+      await vi.waitFor(() => expect(recordText('既往史')).toContain('合成既往史'));
+      expect(container.querySelector('[data-outpatient-emr-field-id="有无1"]')).toBeNull();
+      return;
+    }
+    const section = await openSectionEditor('既往史');
+    const selects = [...section.querySelectorAll('select')];
+    expect(selects.map(el => el.getAttribute('aria-label'))).toEqual(terms);
+    expect(section.querySelectorAll('button')).toHaveLength(9);
+    expect(submit().disabled).toBe(true);
+    const allergy = selects[8];
+    expect(allergy.getAttribute('aria-label')).toBe('药物过敏史');
+    allergy.value = '有';
+    allergy.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0].fieldValues).toEqual({ 有无9: '有' });
+    expect(host.received[0].dictionarySelections).toEqual({ 有无9: { value: '1', text: '有' } });
+    expect(host.received[0].emrFieldValues).toMatchObject({ 有无9: '1' });
+    expect(host.received[0].emrFieldValues).not.toHaveProperty('有无1');
+    expect(host.received[0].emrFieldValues).not.toHaveProperty('有无3');
+    expect(host.model).not.toHaveBeenCalled();
   });
 
   it('edits two source chapters independently when both have the same standard category', async () => {

@@ -678,8 +678,31 @@ export function restoreOutpatientEmrTemplateFromSnapshot(
   targetFieldIds: string[],
   templateDefinition?: string,
 ): OutpatientEmrTemplateParseResult {
-  const fields = snapshotFields.map(cloneOutpatientEmrTemplateField);
-  const sanitizedHtml = prepareOutpatientEmrTemplatePreview(templateHtml).innerHTML;
+  const preview = prepareOutpatientEmrTemplatePreview(templateHtml);
+  const sanitizedHtml = preview.innerHTML;
+  let fields = snapshotFields.map(cloneOutpatientEmrTemplateField);
+  if (templateDefinition !== undefined) {
+    const chapters = readOutpatientEmrChapters(templateDefinition).filter(isTemplateObject);
+    const definedChapters = groupById(chapters, chapter => chapter.ID);
+    const defined = groupById(definitionLeaves(chapters), item => item.leaf.ID);
+    const renderedChapters = groupById(Array.from(preview.content.querySelectorAll<HTMLElement>('[data-article]')), el => el.dataset.id);
+    const rendered = groupById(Array.from(preview.content.querySelectorAll<HTMLElement>('[data-id][data-type]')), el => el.dataset.id);
+    fields = fields.filter(field => {
+      const controls = rendered.get(field.id);
+      const leaves = defined.get(field.id);
+      if (controls?.length !== 1 || leaves?.length !== 1) return false;
+      const { leaf, chapter } = leaves[0];
+      const el = controls[0];
+      const owner = el.closest<HTMLElement>('[data-article]');
+      if (!owner || owner.dataset.id !== field.articleTemplateId || owner.dataset.article !== field.articleId
+        || renderedChapters.get(field.articleTemplateId)?.length !== 1 || definedChapters.get(field.articleTemplateId)?.length !== 1
+        || chapter.ID !== field.articleTemplateId || chapter.ARTICLE !== field.articleId
+        || leaf.TYPE !== field.type || el.dataset.type !== field.type || leaf.NAME !== field.name || el.dataset.name !== field.name
+        || typeof leaf.READONLY !== 'boolean' || el.dataset.readonly !== String(leaf.READONLY)) return false;
+      field.readonly ||= leaf.READONLY;
+      return true;
+    });
+  }
   return selectPairedTargets({ sanitizedHtml, fields }, targetFieldIds, templateDefinition);
 }
 

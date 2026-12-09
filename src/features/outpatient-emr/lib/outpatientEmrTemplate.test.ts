@@ -145,6 +145,17 @@ describe('parseOutpatientEmrTemplate template pair', () => {
     });
   });
 
+  it('excludes historical controls absent from the current definition or assigned to another chapter', () => {
+    const targets = ['初步诊断内容', '肝炎史标志', '肝炎史补充'];
+    const snapshot = parseOutpatientEmrTemplate(html, definition, targets);
+    const chapters = JSON.parse(definition) as Array<{ ID: string; eles: Array<{ ID: string }> }>;
+    for (const chapter of chapters) chapter.eles = chapter.eles.filter(field => field.ID !== '肝炎史标志');
+    const configured = snapshot.fields.map(field => field.id === '肝炎史补充' ? { ...field, articleTemplateId: 'other' } : field);
+    const restored = restoreOutpatientEmrTemplateFromSnapshot(html, configured, targets, JSON.stringify(chapters));
+    expect(restored.targetFields.map(field => field.id)).toEqual(['初步诊断内容']);
+    expect(restored.fields.some(field => field.id === '肝炎史标志' || field.id === '肝炎史补充')).toBe(false);
+  });
+
   it('restores target fields from a historical field snapshot without a definition parse', () => {
     const parsed = parseOutpatientEmrTemplate(
       html,
