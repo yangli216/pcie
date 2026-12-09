@@ -1,4 +1,5 @@
 export { default as ReceptionCapsule } from './ui/ReceptionCapsule.vue';
+export { useChronicRefillSuspension } from './model/useChronicRefillSuspension';
 export {
   applyReceptionClinicalHistorySummaries,
   buildReceptionPatientDraft,

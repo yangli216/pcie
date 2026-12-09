@@ -433,6 +433,7 @@ mod tests {
             current_consultation: Mutex::new(None),
             last_result: Mutex::new(None),
             event_queue: Mutex::new(VecDeque::new()),
+            refill_templates: Default::default(),
             browser_context: Mutex::new(None),
             result_tx: tokio::sync::broadcast::channel(1).0,
         });

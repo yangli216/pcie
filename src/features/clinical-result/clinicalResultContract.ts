@@ -149,6 +149,8 @@ export interface ClinicalResultInput {
   treatmentPlan: string;
   healthEducation: string;
   outpatientRecord?: OutpatientRecord;
+  /** 本轮慢病使用 HIS 模板。分段仅更新诊疗，结束时 outpatientRecord 提供临床依据。 */
+  chronicRefillTemplateRecord?: true;
   /** 同次结构化生成返回的 AI 病历候选；旧结果可缺省并走稳定态兜底。 */
   factSuggestions?: ClinicalRecordFactSuggestion[];
   recommendationPolicy?: ClinicalResultRecommendationPolicy;

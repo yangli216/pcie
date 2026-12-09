@@ -47,6 +47,7 @@ export async function resolveOutpatientVoiceEntry(
 
 export interface OutpatientScenarioRouterOptions {
   currentPatient: Ref<AppPatient | null>;
+  bindChronicRefillTemplate: (fromReception: boolean) => Promise<'fixed' | 'his-template' | false>;
   session: ReceptionSessionController;
   hasCachedVoiceResult: (patient?: AppPatient | null) => boolean;
   fetchFollowUpContext?: (patient: AppPatient | null) => Promise<HisOutpatientFollowUpContext | null>;
@@ -58,6 +59,7 @@ export interface OutpatientScenarioRouterOptions {
   ) => Promise<ClinicalResultInput>;
   beginGeneratedClinicalResult: (input: {
     channel: 'chronic-refill';
+    chronicRefillTemplateRecord?: true;
     message: string;
     stage: 'preparing-context';
   }) => Promise<string>;
@@ -98,6 +100,8 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
     showToast,
     trackError,
   } = options;
+
+  let refillGeneration = 0;
 
   function isCurrentOpportunity(
     opportunity: ReceptionOpportunity,
@@ -141,8 +145,14 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
         return;
       }
       const diagnosisText = scopedCandidate.diagnoses.join('、');
+      refillGeneration += 1;
+      const binding = await options.bindChronicRefillTemplate(entrySource === 'reception-capsule');
+      if (!binding) return;
+      if (!isCurrentOpportunity(opportunity, patientAnchorId)) return;
+      const templateSource = binding === 'his-template' ? { chronicRefillTemplateRecord: true as const } : {};
       generationSessionId = await beginGeneratedClinicalResult({
         channel: 'chronic-refill',
+        ...templateSource,
         stage: 'preparing-context',
         message: `正在读取${diagnosisText}历史资料与院内药品`,
       });
@@ -151,6 +161,7 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
         sessionId: generationSessionId,
         timing,
         entrySource,
+        ...templateSource,
         onProgress: (stage) => {
           if (!isCurrentOpportunity(opportunity, patientAnchorId)) return;
           updateGeneratedClinicalResultProgress(generationSessionId, {
@@ -292,7 +303,7 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
     }
   }
 
-  async function openVoiceEntry(): Promise<OutpatientVoiceEntryDecision> {
+  async function openVoiceEntry(): Promise<OutpatientVoiceEntryDecision | null> {
     const patient = currentPatient.value;
     const patientAnchorId = getPatientContextAnchorId(patient);
     const hasCache = hasCachedVoiceResult(patient);
@@ -309,7 +320,9 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
     }
 
     if (fetchFollowUpContext && patient && hasPatientReportedLabOrExamResults(patient)) {
+      const previousRefillGeneration = refillGeneration;
       const context = await fetchFollowUpContext(patient);
+      if (refillGeneration !== previousRefillGeneration) return null;
       if (
         context?.followUpEligible
         && getPatientContextAnchorId(currentPatient.value) === patientAnchorId

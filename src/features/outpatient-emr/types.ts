@@ -19,9 +19,15 @@ export interface VoiceOutpatientEmrTemplateInput {
   requestId: string;
 }
 
+export interface DiscardedOutpatientTemplateRound {
+  refillReceptionId?: string;
+  releasedVoiceRequestId?: string;
+}
+
 export interface VoiceOutpatientEmrStartContext {
   visitId: string;
   template: VoiceOutpatientEmrTemplateInput;
+  templateBindingSource?: 'reception';
   /** Local page header from the HIS handshake at startVoice. */
   displayOrgName?: string;
 }
@@ -227,6 +233,7 @@ export interface OutpatientEmrPreparedWritebackPayload extends Record<string, un
 
 export interface OutpatientEmrRecordConfirmedPayload
   extends OutpatientEmrPreparedWritebackPayload {
+  templateBindingSource?: 'reception';
   visitId: string;
   emrType: 'outpatient-emr';
   templateMetadata: OutpatientEmrTemplateMetadata;

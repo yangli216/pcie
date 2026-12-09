@@ -98,11 +98,13 @@ pub struct ConsultationResult {
 const CONSULTATION_EVENT_QUEUE_LIMIT: usize = 100;
 
 mod commands;
+mod refill_templates;
 
 pub struct AppState {
     pub current_consultation: Mutex<Option<PatientInfo>>,
     pub last_result: Mutex<Option<ConsultationResult>>,
     pub event_queue: Mutex<VecDeque<ConsultationResult>>,
+    pub(crate) refill_templates: refill_templates::RefillTemplates,
     pub browser_context: Mutex<Option<BrowserContext>>,
     pub result_tx: tokio::sync::broadcast::Sender<()>,
 }
@@ -120,7 +122,13 @@ pub fn append_consultation_event(
             .map_err(|error| error.to_string())?;
         *last_result = Some(result.clone());
     }
+    queue_consultation_event(state, result)
+}
 
+fn queue_consultation_event(
+    state: &SharedAppState,
+    result: ConsultationResult,
+) -> Result<(), String> {
     {
         let mut event_queue = state
             .event_queue
@@ -628,37 +636,51 @@ fn apply_main_window_geometry(
 async fn complete_consultation(
     state: tauri::State<'_, SharedAppState>,
     result: ConsultationResult,
+    refill_reception_id: Option<uuid::Uuid>,
 ) -> Result<(), String> {
-    append_consultation_event(state.inner(), result)?;
+    publish_completed_result(state.inner(), result, refill_reception_id)?;
     println!("Consultation completed, result saved and notified.");
     Ok(())
 }
 
-/// 仅在 last_result 为空时写入取消结果。
+fn publish_completed_result(
+    state: &SharedAppState,
+    mut result: ConsultationResult,
+    refill_reception_id: Option<uuid::Uuid>,
+) -> Result<(), String> {
+    if let Some(id) = refill_reception_id {
+        if result.record["resultType"] != "cancelled" {
+            return Err("接诊票据只能用于释放本轮模板查询".into());
+        }
+        // Serialize release + event publication with receive/stop, including a new reception for the same visit.
+        let _current = state.current_consultation.lock().map_err(|error| error.to_string())?;
+        let Some((trace, sequence)) = state.refill_templates.release_round(id, &result.consultation_id) else {
+            return Ok(());
+        };
+        result.record["releasedRefillReceptionTraceId"] = serde_json::json!(trace);
+        result.record["releasedRefillLookupSequence"] = serde_json::json!(sequence);
+        return append_consultation_event(state, result);
+    }
+    append_consultation_event(state, result)
+}
+
+/// 仅在本次就诊尚无事件时写入取消结果。
 /// 用于 exitWork 时兜底：如果接诊已正常完成（已有 result），则不覆盖；
-/// 如果用户直接关闭窗口导致没有结果，则写入 cancelled 通知 SDK 停止轮询。
+/// 如果用户直接关闭窗口导致没有结果，则写入 cancelled 事件通知 SDK。
 #[tauri::command]
 async fn cancel_consultation_if_pending(
     state: tauri::State<'_, SharedAppState>,
 ) -> Result<bool, String> {
-    let consultation_id = {
-        let current = state
-            .current_consultation
-            .lock()
-            .map_err(|e| e.to_string())?;
-        current
-            .as_ref()
-            .map(|p| p.id_pi.clone())
-            .unwrap_or_default()
-    };
+    cancel_pending_for_current_reception(state.inner())
+}
 
-    {
-        let last_result = state.last_result.lock().map_err(|e| e.to_string())?;
-        if last_result.is_some() {
-            // 已有结果（正常完成或已取消），不覆盖
-            println!("cancel_consultation_if_pending: result already exists, skip.");
-            return Ok(false);
-        }
+fn cancel_pending_for_current_reception(state: &SharedAppState) -> Result<bool, String> {
+    let current = state.current_consultation.lock().map_err(|error| error.to_string())?;
+    let Some(patient) = current.as_ref() else { return Ok(false); };
+    let consultation_id = patient.id_pi.clone();
+    let mut last_result = state.last_result.lock().map_err(|error| error.to_string())?;
+    if last_result.is_some() {
+        return Ok(false);
     }
 
     // 没有结果 → 写入取消
@@ -666,18 +688,17 @@ async fn cancel_consultation_if_pending(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    append_consultation_event(
-        state.inner(),
-        ConsultationResult {
-            status: Some("cancelled".to_string()),
-            consultation_id,
-            timestamp,
-            record: serde_json::json!({
-                "resultType": "cancelled",
-                "reason": "User closed the consultation window"
-            }),
-        },
-    )?;
+    let cancelled = ConsultationResult {
+        status: Some("cancelled".to_string()),
+        consultation_id,
+        timestamp,
+        record: serde_json::json!({
+            "resultType": "cancelled",
+            "reason": "User closed the consultation window"
+        }),
+    };
+    *last_result = Some(cancelled.clone());
+    queue_consultation_event(state, cancelled)?;
     println!("cancel_consultation_if_pending: wrote cancelled result and notified.");
     Ok(true)
 }
@@ -920,6 +941,7 @@ pub fn run() {
         current_consultation: Mutex::new(None),
         last_result: Mutex::new(None),
         event_queue: Mutex::new(VecDeque::new()),
+        refill_templates: Default::default(),
         browser_context: Mutex::new(None),
         result_tx,
     });
@@ -957,6 +979,7 @@ pub fn run() {
             set_window_position,
             apply_main_window_geometry,
             complete_consultation,
+            http_server::request_chronic_refill_template,
             cancel_consultation_if_pending,
             check_app_update,
             install_app_update,

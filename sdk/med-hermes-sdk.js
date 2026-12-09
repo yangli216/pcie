@@ -204,32 +204,32 @@
     };
   }
 
-  function prepareVoicePatientPayload(patient) {
+  function prepareVoicePatientPayload(patient, entry) {
     if (!patient || !Object.prototype.hasOwnProperty.call(patient, 'outpatientEmr')) {
       return patient;
     }
     if (!isExactNonEmptyString(patient.idVis)) {
-      throw new Error('startVoice 动态门诊模板模式要求无首尾空白的 idVis');
+      throw new Error(entry + ' 动态门诊模板模式要求无首尾空白的 idVis');
     }
     var template = patient.outpatientEmr;
     if (!isStrictOutpatientEmrJsonObject(template)) {
-      throw new Error('startVoice outpatientEmr 必须是严格对象');
+      throw new Error(entry + ' outpatientEmr 必须是严格对象');
     }
     if (typeof Object.getOwnPropertySymbols === 'function'
       && Object.getOwnPropertySymbols(template).length > 0) {
-      throw new Error('startVoice outpatientEmr 不能包含 Symbol 字段');
+      throw new Error(entry + ' outpatientEmr 不能包含 Symbol 字段');
     }
     var keys = Object.getOwnPropertyNames(template);
     if (keys.length !== VOICE_OUTPATIENT_EMR_TEMPLATE_FIELDS.length) {
-      throw new Error('startVoice outpatientEmr 必须且只能包含六个文档化字段');
+      throw new Error(entry + ' outpatientEmr 必须且只能包含六个文档化字段');
     }
     for (var keyIndex = 0; keyIndex < keys.length; keyIndex++) {
       if (VOICE_OUTPATIENT_EMR_TEMPLATE_FIELDS.indexOf(keys[keyIndex]) < 0) {
-        throw new Error('startVoice outpatientEmr 包含未支持字段: ' + keys[keyIndex]);
+        throw new Error(entry + ' outpatientEmr 包含未支持字段: ' + keys[keyIndex]);
       }
       var descriptor = Object.getOwnPropertyDescriptor(template, keys[keyIndex]);
       if (!descriptor || !descriptor.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
-        throw new Error('startVoice outpatientEmr 只能包含可枚举的普通 JSON 字段');
+        throw new Error(entry + ' outpatientEmr 只能包含可枚举的普通 JSON 字段');
       }
     }
     if (!isExactNonEmptyString(template.templateId)
@@ -239,16 +239,16 @@
       || !template.templateHtml.trim()
       || typeof template.templateDefinition !== 'string'
       || !template.templateDefinition.trim()) {
-      throw new Error('startVoice outpatientEmr 模板身份或模板原文无效');
+      throw new Error(entry + ' outpatientEmr 模板身份或模板原文无效');
     }
     if (!Array.isArray(template.targetFieldIds) || template.targetFieldIds.length === 0) {
-      throw new Error('startVoice outpatientEmr targetFieldIds 至少需要一个字段');
+      throw new Error(entry + ' outpatientEmr targetFieldIds 至少需要一个字段');
     }
     var uniqueTargetIds = {};
     for (var targetIndex = 0; targetIndex < template.targetFieldIds.length; targetIndex++) {
       var targetId = template.targetFieldIds[targetIndex];
       if (!isExactNonEmptyString(targetId) || uniqueTargetIds[targetId]) {
-        throw new Error('startVoice outpatientEmr targetFieldIds 必须无空白且不重复');
+        throw new Error(entry + ' outpatientEmr targetFieldIds 必须无空白且不重复');
       }
       uniqueTargetIds[targetId] = true;
     }
@@ -262,6 +262,93 @@
         requestId: template.requestId
       }
     });
+  }
+
+  function createPatientTemplateScope(patient) {
+    var template = patient && patient.outpatientEmr;
+    return template ? {
+      patientId: getPatientId(patient),
+      visitId: patient.idVis,
+      templateId: template.templateId,
+      templateName: template.templateName,
+      requestId: template.requestId,
+      targetFieldIds: template.targetFieldIds.slice()
+    } : null;
+  }
+
+  function baiyunTemplateAdapter() {
+    var phis = typeof com !== 'undefined' && com.bsoft && com.bsoft.rbmh && com.bsoft.rbmh.phis;
+    var station = phis && phis.ods && phis.ods.doctorStation;
+    var ctor = station && station.comm && station.comm.MedHermes;
+    var adapter = ctor && ctor.prototype;
+    // The older local override requires a task registered by HIS startVoice.
+    if (!adapter || typeof adapter.trackPcieDocumentReceipt === 'function'
+      || typeof adapter.buildOutpatientEmrSpec !== 'function' || typeof adapter.genRequestId !== 'function') return null;
+    return adapter;
+  }
+
+  function baiyunEditorOwner(owner) {
+    var station = typeof $env !== 'undefined' && $env.doctorStationContext;
+    var patient = station && station.patientInfo;
+    var view = station && station.EMRView;
+    var data = view && view.data;
+    var editorPatient = data && data.patientInfo;
+    if (!patient || patient.idPi !== owner.patientId || patient.idVis !== owner.visitId
+      || (station.visit && station.visit.idVis && station.visit.idVis !== owner.visitId)
+      || !editorPatient || editorPatient.idPi !== owner.patientId || editorPatient.idVis !== owner.visitId
+      || typeof view.getPcieEmrSnapshot !== 'function' || typeof view.checkPcieTemplateTargets === 'function') return null;
+    var root = view.vue && view.vue.$refs && view.vue.$refs.EMR;
+    var outpatient = root && root.$refs && root.$refs.OUTPATIENT;
+    var vm = outpatient && outpatient.$refs && outpatient.$refs.record;
+    var record = vm && vm.record;
+    var mountedPatient = vm && vm.patientInfo;
+    var current = outpatient && outpatient.recordContent;
+    var editor = vm && typeof vm.getCurrentEditor === 'function' && vm.getCurrentEditor();
+    var templateId = data.idTep || (data.emrTplInfo && data.emrTplInfo.idTep);
+    if (!mountedPatient || mountedPatient.idPatient !== owner.patientId || mountedPatient.idHospital !== owner.visitId
+      || !editor || editor !== outpatient.myEditor || !editor.document || !editor.document.body
+      || !record || !current || record.historyMedId || !isExactNonEmptyString(templateId)
+      || record.idTep !== templateId || current.idTep !== templateId
+      || record.idMedrecdoc !== current.idMedrecdoc || (!record.idMedrecdoc && record !== current)) return null;
+    return { station: station, view: view, editor: editor, record: record, recordId: record.idMedrecdoc, templateId: templateId };
+  }
+
+  function sameBaiyunDocument(first, second) {
+    return !!first && !!second && first.station === second.station && first.view === second.view
+      && first.editor === second.editor && first.record === second.record
+      && first.recordId === second.recordId && first.templateId === second.templateId;
+  }
+
+  function readBaiyunRefillTemplate(owner) {
+    try {
+      var adapter = baiyunTemplateAdapter();
+      var documentOwner = baiyunEditorOwner(owner);
+      if (!adapter || !documentOwner) return null;
+      // Use the HIS builder and its request ID. This method does not start voice or save a document.
+      var spec = adapter.buildOutpatientEmrSpec();
+      if (!spec || spec.templateId !== documentOwner.templateId
+        || !sameBaiyunDocument(documentOwner, baiyunEditorOwner(owner))) return null;
+      var patient = prepareVoicePatientPayload({ idPi: owner.patientId, idVis: owner.visitId, outpatientEmr: spec }, 'receivePatient');
+      return { patient: patient, documentOwner: documentOwner };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function stillAuthorizedBaiyunRefill(owner) {
+    try {
+      var capture = owner.authorized;
+      var live = baiyunEditorOwner(owner);
+      if (!sameBaiyunDocument(capture.documentOwner, live)) return false;
+      // The five-field HIS getter rechecks current source and authorization without minting another request.
+      var now = live.view.getPcieEmrSnapshot();
+      var original = capture.patient.outpatientEmr;
+      return !!now && now.templateId === original.templateId && now.templateHtml === original.templateHtml
+        && now.templateDefinition === original.templateDefinition && Array.isArray(now.targetFieldIds)
+        && now.targetFieldIds.length === original.targetFieldIds.length
+        && original.targetFieldIds.every(function (id) { return now.targetFieldIds.indexOf(id) >= 0; })
+        && sameBaiyunDocument(live, baiyunEditorOwner(owner));
+    } catch (_) { return false; }
   }
 
   function hasNonEmptyOutpatientEmrFact(value, visited) {
@@ -546,6 +633,8 @@
     var combinedReferenceMessage = '等待 HIS 完成动态模板及已选诊疗内容回写并回执';
     var isStandaloneResult = record.referenceMessage === standaloneReferenceMessage;
     var isCombinedResult = record.referenceMessage === combinedReferenceMessage;
+    if (Object.prototype.hasOwnProperty.call(record, 'templateBindingSource')
+      && (record.templateBindingSource !== 'reception' || !isCombinedResult || !voiceScope)) return false;
     if (
       !isExactNonEmptyString(record.consultationId)
       || !isExactNonEmptyString(record.visitId)
@@ -611,6 +700,11 @@
     }
 
     var valueKeys = Object.keys(record.fieldValues);
+    if (isCombinedResult && voiceScope && (
+      !matchesOutpatientEmrPending(voiceScope, record)
+      || metadata.templateName !== voiceScope.templateName
+      || !valueKeys.every(function (id) { return voiceScope.targetFieldIds.indexOf(id) >= 0; })
+    )) return false;
     if (valueKeys.length !== metadata.fields.length) return false;
     var bindings = record.emrFieldValues;
     if (bindings) {
@@ -1067,6 +1161,9 @@
     this._connected = false;
     this._destroyed = false;
     this._browserCtx = null;
+    this._releasedVoiceRequests = [];
+    this._refillReception = null;
+    this._receptionTemplateScope = null;
     this._voiceTemplateScope = null;
     this._voiceSessionIdentity = null;
     this._currentPatientId = null;
@@ -1074,6 +1171,7 @@
     this._lastEventConsultationId = null;
     this._pendingInpatientEmrRequests = [];
     this._pendingOutpatientEmrRequests = [];
+    this._refillStopBarrier = null;
   }
 
   // 代理事件方法
@@ -1252,6 +1350,8 @@
    */
   MedHermes.prototype.startConsultation = function (patient) {
     var self = this;
+    this._refillReception = null;
+    this._receptionTemplateScope = null;
     this._voiceTemplateScope = null;
     this._voiceSessionIdentity = null;
     this._currentPatientId = getPatientId(patient);
@@ -1279,6 +1379,8 @@
   MedHermes.prototype.assist = function (patient, action) {
     var self = this;
     var payload = assign({}, patient, { action: action });
+    this._refillReception = null;
+    this._receptionTemplateScope = null;
     this._voiceTemplateScope = null;
     this._voiceSessionIdentity = null;
     this._currentPatientId = getPatientId(patient);
@@ -1315,7 +1417,7 @@
     var self = this;
     var payload;
     try {
-      payload = prepareVoicePatientPayload(patient);
+      payload = prepareVoicePatientPayload(patient, 'startVoice');
     } catch (error) {
       return Promise.reject(error);
     }
@@ -1325,22 +1427,28 @@
     var reopening = previousSession && patientId
       && previousSession.patientId === patientId
       && (!explicitVisitId || previousSession.consultationId === explicitVisitId);
-    if (!reopening) {
-      this._voiceTemplateScope = payload && payload.outpatientEmr ? {
-        visitId: payload.idVis,
-        templateId: payload.outpatientEmr.templateId,
-        templateName: payload.outpatientEmr.templateName,
-        requestId: payload.outpatientEmr.requestId,
-        targetFieldIds: payload.outpatientEmr.targetFieldIds.slice()
-      } : null;
+    var refillOwner = this._refillReception;
+    if (refillOwner && (refillOwner.patientId !== patientId || (explicitVisitId && refillOwner.visitId !== explicitVisitId))) {
+      this._refillReception = null;
+    }
+    var receptionScope = this._receptionTemplateScope;
+    if (receptionScope && (receptionScope.patientId !== patientId || (explicitVisitId && receptionScope.visitId !== explicitVisitId))) {
+      this._receptionTemplateScope = null;
+    }
+    var bindingFirstTemplate = reopening && !this._voiceTemplateScope && !!(payload && payload.outpatientEmr);
+    if (!reopening || bindingFirstTemplate) {
+      this._voiceTemplateScope = createPatientTemplateScope(payload);
       if (payload) {
         this._currentPatientId = getPatientId(payload);
-        this._currentConsultationId = getPatientAnchorId(payload);
+        this._currentConsultationId = explicitVisitId || (this._refillReception && this._refillReception.visitId)
+          || getPatientAnchorId(payload);
       }
       this._voiceSessionIdentity = {
         patientId: this._currentPatientId,
         consultationId: this._currentConsultationId
       };
+    }
+    if (!reopening) {
       this._lastResultKey = '';
       this._lastEventId = '';
       this._lastEventConsultationId = null;
@@ -1355,8 +1463,8 @@
       self._resumeEventChannelIfNeeded();
       return result;
     }).catch(function (error) {
-      if (!reopening && self._voiceSessionIdentity === startedSession) {
-        self._voiceSessionIdentity = null;
+      if ((!reopening || bindingFirstTemplate) && self._voiceSessionIdentity === startedSession) {
+        self._voiceSessionIdentity = bindingFirstTemplate ? previousSession : null;
         self._voiceTemplateScope = null;
       }
       throw error;
@@ -1411,6 +1519,8 @@
       return Promise.reject(new Error('generateInpatientEmr 缺少 admissionId、templateId、templateName 或 htmlContent'));
     }
 
+    this._refillReception = null;
+    this._receptionTemplateScope = null;
     this._voiceTemplateScope = null;
     this._voiceSessionIdentity = null;
     this._currentPatientId = payload.admissionId;
@@ -1541,6 +1651,8 @@
     }
     this._rejectReplacedOutpatientEmrRequests(payload);
 
+    this._refillReception = null;
+    this._receptionTemplateScope = null;
     this._voiceTemplateScope = null;
     this._voiceSessionIdentity = null;
     this._currentPatientId = payload.visitId;
@@ -1563,12 +1675,14 @@
    */
   MedHermes.prototype.stop = function () {
     var self = this;
+    this._refillReception = null;
+    this._receptionTemplateScope = null;
     this._voiceTemplateScope = null;
     this._voiceSessionIdentity = null;
     this._currentPatientId = null;
     this._currentConsultationId = null;
     this._lastEventConsultationId = null;
-    return this._callWithFallback(
+    var stopped = this._callWithFallback(
       function () { return self._http.post('/consultation/stop', {}); },
       'stop-consultation',
       {}
@@ -1577,6 +1691,13 @@
         self._resumeEventChannelIfNeeded();
         return result;
       });
+    // The HIS can call stop() and receivePatient() without awaiting either.
+    // A delayed stop must finish before a new on-demand ticket is issued.
+    var settled = stopped.then(function () {}, function () {});
+    var barrier = this._refillStopBarrier ? Promise.all([this._refillStopBarrier, settled]) : settled;
+    this._refillStopBarrier = barrier;
+    barrier.then(function () { if (self._refillStopBarrier === barrier) self._refillStopBarrier = null; });
+    return stopped;
   };
 
   /**
@@ -1587,7 +1708,19 @@
    */
   MedHermes.prototype.receivePatient = function (patientId, optionalInfo) {
     var self = this;
-    var payload = assign({ idPi: patientId }, optionalInfo || {});
+    var payload;
+    try {
+      payload = prepareVoicePatientPayload(assign({ idPi: patientId }, optionalInfo || {}), 'receivePatient');
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    var receptionScope = createPatientTemplateScope(payload);
+    var onDemand = !receptionScope && isExactNonEmptyString(payload.idPi) && isExactNonEmptyString(payload.idVis)
+      && baiyunTemplateAdapter() ? { patientId: payload.idPi, visitId: payload.idVis } : null;
+    this._refillReception = onDemand;
+    delete payload.requestRefillTemplateOnDemand;
+    var httpPayload = onDemand ? assign({}, payload, { requestRefillTemplateOnDemand: true }) : payload;
+    this._receptionTemplateScope = receptionScope;
     this._voiceTemplateScope = null;
     this._voiceSessionIdentity = null;
     this._currentPatientId = getPatientId(payload);
@@ -1596,13 +1729,76 @@
     this._lastEventId = '';
     this._lastEventConsultationId = null;
 
-    return this._callWithFallback(
-      function () { return self._http.post('/consultation/receive', payload); },
-      'receive-patient',
-      payload
-    ).then(function (result) {
+    function postReception() {
+      // Also check after the handshake or a launch retry: the doctor may have changed visits.
+      if (onDemand) {
+        if (self._refillReception !== onDemand) return Promise.resolve({ status: 'cancelled' });
+        onDemand.sentAt = Date.now();
+      }
+      return self._http.post('/consultation/receive', httpPayload);
+    }
+    function send() {
+      if (onDemand && self._refillReception !== onDemand) return Promise.resolve({ status: 'cancelled' });
+      return self._callWithFallback(postReception, receptionScope || onDemand ? 'launch' : 'receive-patient',
+        receptionScope || onDemand ? undefined : payload);
+    }
+    var sent = onDemand && this._refillStopBarrier ? this._refillStopBarrier.then(send) : send();
+    return sent.then(function (result) {
+      if (onDemand && self._refillReception === onDemand) {
+        if (result && isExactNonEmptyString(result.refillReceptionId)) {
+          onDemand.id = result.refillReceptionId;
+          onDemand.traceId = result.traceId;
+          var early = onDemand.pendingStops && onDemand.pendingStops[onDemand.traceId];
+          delete onDemand.pendingStops;
+          if (early) self._deliverCancellation(early);
+          if (self._refillReception === onDemand) self._subscribeRefillReception();
+        } else {
+          self._refillReception = null;
+        }
+      }
       self._resumeEventChannelIfNeeded();
       return result;
+    }).catch(function (error) {
+      if (self._refillReception === onDemand) self._refillReception = null;
+      if (self._receptionTemplateScope === receptionScope) self._receptionTemplateScope = null;
+      throw error;
+    });
+  };
+
+  MedHermes.prototype._subscribeRefillReception = function () {
+    var owner = this._refillReception;
+    if (!owner || !owner.id || !this._ws || this._ws.readyState !== 1) return;
+    try {
+      this._ws.send(JSON.stringify({ type: 'refill-template-subscribe', refillReceptionId: owner.id }));
+    } catch (_) { /* The active ticket subscribes again on reconnect. */ }
+  };
+
+  MedHermes.prototype._answerRefillTemplate = function (lookupId, sequence) {
+    var self = this;
+    var owner = this._refillReception;
+    if (!owner || !owner.id || !isExactNonEmptyString(lookupId) || this._currentPatientId !== owner.patientId
+      || this._currentConsultationId !== owner.visitId) return;
+    var lookup = owner.lookup;
+    if (sequence !== undefined && (!Number.isSafeInteger(sequence) || sequence <= (owner.releasedThrough || 0)
+      || (lookup && sequence < lookup.sequence))) return;
+    if (!lookup || lookup.id !== lookupId) {
+      owner.authorized = null;
+      this._receptionTemplateScope = null;
+      lookup = { id: lookupId, sequence: sequence, capture: readBaiyunRefillTemplate(owner) };
+      owner.lookup = lookup;
+    }
+    if (lookup.posting || lookup.accepted || this._refillReception !== owner) return;
+    lookup.posting = true;
+    var capture = lookup.capture;
+    return this._http.post('/consultation/refill-template', {
+      refillReceptionId: owner.id, lookupId: lookupId, outpatientEmr: capture ? capture.patient.outpatientEmr : null
+    }).then(function (result) {
+      if (!result || result.status !== 'success' || self._refillReception !== owner || owner.lookup !== lookup) return;
+      lookup.accepted = true;
+      owner.authorized = capture;
+      self._receptionTemplateScope = capture ? createPatientTemplateScope(capture.patient) : null;
+    }).catch(function () { /* An expired lookup cannot authorize a new result. */ }).then(function () {
+      lookup.posting = false;
     });
   };
 
@@ -1781,6 +1977,7 @@
           self._emitter.emit('connected', self._lastHandshakeResult || { reconnected: true });
         }
         console.log('[MedHermes] WebSocket connected successfully');
+        self._subscribeRefillReception();
         // 连接成功后，恢复先前中断的接诊状态
         self._restoreActiveSessionIfNeeded();
       };
@@ -1796,17 +1993,16 @@
           return;
         }
 
+        if (parsed && parsed.type === 'refill-template-request') {
+          if (self._ws === ws) self._answerRefillTemplate(parsed.lookupId, parsed.lookupSequence);
+          return;
+        }
         var envelope = normalizeEventEnvelope(parsed);
         if (!envelope || envelope.state === 'pending' || !envelope.event) return;
 
         var event = envelope.event;
-        var record = event.payload || {};
         if (envelope.state === 'cancelled' || event.type === 'cancelled') {
-          self._dispatchEnvelope(envelope);
-          var cancelErr = new Error(record.reason || 'Consultation cancelled by user');
-          cancelErr.code = 'CANCELLED';
-          cancelErr.result = envelope;
-          self._emitter.emit('error', cancelErr);
+          self._deliverCancellation(envelope);
           return;
         }
 
@@ -1881,6 +2077,7 @@
 
   /** 销毁实例，清理全部资源 */
   MedHermes.prototype.destroy = function () {
+    this._refillReception = null;
     this._destroyed = true;
     this._isChannelPersistent = false;
     if (this._subscriptionActive) {
@@ -2147,6 +2344,14 @@
     });
   };
 
+  MedHermes.prototype._deliverCancellation = function (envelope) {
+    if (this._dispatchEnvelope(envelope) === false) return;
+    var cancelErr = new Error(envelope.event.payload.reason || 'Consultation cancelled by user');
+    cancelErr.code = 'CANCELLED';
+    cancelErr.result = envelope;
+    this._emitter.emit('error', cancelErr);
+  };
+
   /** 处理 WebSocket 事件：去重 + 分发事件 */
   MedHermes.prototype._dispatchEnvelope = function (envelope) {
     if (!envelope || !envelope.event) return;
@@ -2155,6 +2360,44 @@
     var consultationId = String(envelope.event.consultationId || '');
     var currentPatientId = String(this._currentPatientId || '');
     var currentConsultationId = String(this._currentConsultationId || '');
+    var owner = this._refillReception;
+    var cancelled = envelope.state === 'cancelled' || envelope.event.type === 'cancelled';
+    var cancelledRecord = cancelled && envelope.event.payload || {};
+    var stopping = Object.prototype.hasOwnProperty.call(cancelledRecord, 'stoppedRefillReceptionTraceId');
+    var roundRelease = Object.prototype.hasOwnProperty.call(cancelledRecord, 'releasedRefillReceptionTraceId');
+    var releasedVoice = roundRelease && isExactNonEmptyString(cancelledRecord.releasedVoiceRequestId)
+      ? cancelledRecord.releasedVoiceRequestId : null;
+    var matchesVoiceRelease = this._voiceTemplateScope && this._voiceTemplateScope.requestId === releasedVoice;
+    // An independent HIS listener still needs the cancellation. A separately bound task is only affected by its own request.
+    if (roundRelease && !owner && (this._voiceTemplateScope || this._receptionTemplateScope) && !matchesVoiceRelease) return false;
+    if (owner && cancelled) {
+      if (!consultationId || (consultationId !== owner.visitId && consultationId !== owner.patientId)) return false;
+      if (stopping || roundRelease) {
+        var trace = stopping ? cancelledRecord.stoppedRefillReceptionTraceId : cancelledRecord.releasedRefillReceptionTraceId;
+        if (!isExactNonEmptyString(trace) || !owner.sentAt) return false;
+        if (!owner.id) {
+          // A terminal event may precede the receive HTTP acknowledgement.
+          if (!owner.pendingStops) owner.pendingStops = Object.create(null);
+          var queued = owner.pendingStops[trace];
+          if (stopping || !queued || !Object.prototype.hasOwnProperty.call(queued.event.payload, 'stoppedRefillReceptionTraceId')) {
+            owner.pendingStops[trace] = envelope;
+          }
+          return false;
+        }
+        if (trace !== owner.traceId) return false;
+        if (!stopping) {
+          var released = cancelledRecord.releasedRefillLookupSequence;
+          if (!Number.isSafeInteger(released) || released < 0 || released < (owner.releasedThrough || 0)
+            || (owner.lookup && owner.lookup.sequence > released)) return false;
+          owner.releasedThrough = released;
+          owner.lookup = null;
+          owner.authorized = null;
+        }
+      } else if (!owner.sentAt || envelope.event.timestamp < owner.sentAt
+        || (envelope.event.timestamp === owner.sentAt && cancelledRecord.reason === 'Consultation stopped by user')) {
+        return false;
+      }
+    }
     if (
       consultationId
       && currentPatientId
@@ -2162,7 +2405,7 @@
       && consultationId !== currentPatientId
       && consultationId !== currentConsultationId
     ) {
-      return; // 忽略非当前患者/就诊的结果
+      return false; // 忽略非当前患者/就诊的结果
     }
     if (
       consultationId
@@ -2170,12 +2413,12 @@
       && !currentConsultationId
       && consultationId !== currentPatientId
     ) {
-      return; // 忽略非当前患者的结果
+      return false; // 忽略非当前患者的结果
     }
 
     // 去重
     var key = buildEventKey(envelope);
-    if (key === this._lastResultKey) return;
+    if (key === this._lastResultKey) return false;
     this._lastResultKey = key;
 
     var event = envelope.event;
@@ -2193,26 +2436,47 @@
         }
       }
     }
-    var voiceScope = this._voiceTemplateScope;
-    var voiceScopeMismatch = voiceScope && record.referenceMessage === '等待 HIS 完成动态模板及已选诊疗内容回写并回执'
-      && (!matchesOutpatientEmrPending(voiceScope, record)
-        || record.templateMetadata.templateName !== voiceScope.templateName
-        || !Object.keys(record.fieldValues || {}).every(function (id) { return voiceScope.targetFieldIds.indexOf(id) >= 0; }));
-    var malformedOutpatientEvent = record.emrType === 'outpatient-emr'
+    var receptionResult = record.templateBindingSource === 'reception';
+    var voiceScope = receptionResult ? this._receptionTemplateScope : this._voiceTemplateScope;
+    var combinedResult = record.referenceMessage === '等待 HIS 完成动态模板及已选诊疗内容回写并回执';
+    var missingBinding = combinedResult && !voiceScope && (receptionResult || this._refillReception
+      || this._receptionTemplateScope || this._releasedVoiceRequests.some(function (released) {
+        return released.visitId === record.consultationId && released.requestId === record.requestId;
+      }));
+    var invalidBindingSource = Object.prototype.hasOwnProperty.call(record, 'templateBindingSource')
+      && (!receptionResult || record.emrType !== 'outpatient-emr' || outpatientResultType !== 'record-confirmed');
+    var refillOwner = receptionResult && this._refillReception;
+    var malformedOutpatientEvent = invalidBindingSource || record.emrType === 'outpatient-emr'
       && (
         (outpatientResultType === 'record-confirmed'
-          && (voiceScopeMismatch || !isCompleteOutpatientEmrConfirmedRecord(record, expected, voiceScope)))
+          && (missingBinding || !isCompleteOutpatientEmrConfirmedRecord(record, expected, voiceScope)))
         || (outpatientResultType === 'cancelled'
           && !isOutpatientEmrCancelledRecord(record))
       );
+    var staleRefillDocument = !malformedOutpatientEvent && refillOwner && refillOwner.authorized
+      && !stillAuthorizedBaiyunRefill(refillOwner);
+    if (staleRefillDocument) malformedOutpatientEvent = true;
 
     // 分发通用 envelope 事件 + 按业务类型分发 payload
     this._lastEventId = event.id || '';
     this._lastEventConsultationId = consultationId || this._lastEventConsultationId;
+    if (staleRefillDocument) {
+      this.sendFeedback(record.requestId, 'failed', '当前 HIS 文书或可写模板字段已变化，请重新打开复诊配药。')
+        .catch(function () { console.warn('[MedHermes] Failed to acknowledge changed refill document'); });
+    }
     if (!malformedOutpatientEvent) {
       if (resultType === 'cancelled') {
-        this._voiceSessionIdentity = null;
-        this._voiceTemplateScope = null;
+        if (roundRelease && releasedVoice) {
+          this._releasedVoiceRequests.push({ visitId: consultationId, requestId: releasedVoice });
+          // The Bridge retains at most 100 result events for replay.
+          if (this._releasedVoiceRequests.length > 100) this._releasedVoiceRequests.shift();
+        }
+        if (!roundRelease || !this._voiceTemplateScope || matchesVoiceRelease) {
+          this._voiceSessionIdentity = null;
+          this._voiceTemplateScope = null;
+        }
+        if (!roundRelease || owner) this._receptionTemplateScope = null;
+        if (!roundRelease || stopping) this._refillReception = null;
       }
       this._emitter.emit('event', envelope);
       this._emitter.emit(resultType, record);

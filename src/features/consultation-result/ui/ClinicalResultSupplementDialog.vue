@@ -5,6 +5,7 @@ import { useClinicalResultSupplementInput } from '../model/useClinicalResultSupp
 
 const props = defineProps<{
   open: boolean;
+  suspended?: boolean;
   disabled?: boolean;
   guidance?: string;
 }>();
@@ -36,6 +37,11 @@ watch(
   },
 );
 
+// 收起窗口时按已有的“停止并识别”动作保留口述，恢复后继续编辑同一份文字。
+watch([() => props.suspended, recording], ([suspended, active]) => {
+  if (suspended && active) void toggleRecording();
+});
+
 onUnmounted(() => {
   void discardRecording();
 });
@@ -56,7 +62,7 @@ function confirm(): void {
 <template>
   <Teleport to="body">
     <div
-      v-if="props.open"
+      v-if="props.open && !props.suspended"
       class="supplement-overlay"
       role="presentation"
       @click.self="closeDialog"

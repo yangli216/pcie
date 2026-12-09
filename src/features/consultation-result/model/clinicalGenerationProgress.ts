@@ -1,4 +1,5 @@
 import type {
+  ClinicalResultChannel,
   ClinicalResultGenerationState,
   ClinicalResultRecommendationType,
 } from '@features/clinical-result';
@@ -28,6 +29,8 @@ export interface ClinicalGenerationProgress {
 }
 
 interface BuildClinicalGenerationProgressInput {
+  channel: ClinicalResultChannel;
+  chronicRefillTemplateRecord?: boolean;
   generation?: ClinicalResultGenerationState;
   treatmentLoading?: boolean;
   treatmentStates?: Record<ClinicalResultRecommendationType, ClinicalTreatmentGenerationStatus>;
@@ -110,10 +113,12 @@ export function buildClinicalGenerationProgress(
 
   if (input.generation?.status === 'streaming') {
     const ready = new Set(input.generation.readySections);
-    const phases = ready.has('review_plan') || ready.has('recommended_medicines')
-      ? CHRONIC_REFILL_PHASES
-      : RECORD_PHASES;
-    const completed = phases.map((phase) => phase.sections.every((section) => ready.has(section)));
+    const phases = input.channel === 'chronic-refill' ? CHRONIC_REFILL_PHASES : RECORD_PHASES;
+    const completed = phases.map((phase) => {
+      // The template-bound refill publishes its record only after the clinical stream finishes.
+      if (input.chronicRefillTemplateRecord && phase.key === 'record') return ready.has('diagnoses');
+      return phase.sections.every((section) => ready.has(section));
+    });
     const activeIndex = completed.findIndex((value) => !value);
     const steps = phases.map((phase, index) => ({
       key: phase.key,

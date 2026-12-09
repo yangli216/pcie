@@ -4,6 +4,7 @@ import { buildClinicalGenerationProgress } from './clinicalGenerationProgress';
 describe('buildClinicalGenerationProgress', () => {
   it('reports the next concrete record-analysis phase', () => {
     const progress = buildClinicalGenerationProgress({
+      channel: 'voice',
       generation: {
         status: 'streaming',
         readySections: ['record_core', 'history_context'],
@@ -21,6 +22,7 @@ describe('buildClinicalGenerationProgress', () => {
 
   it('does not expose treatment finalization as a standalone catalog-matching phase', () => {
     const progress = buildClinicalGenerationProgress({
+      channel: 'voice',
       generation: { status: 'complete', readySections: [] },
       treatmentLoading: true,
       treatmentStates: {
@@ -44,6 +46,7 @@ describe('buildClinicalGenerationProgress', () => {
 
   it('keeps non-voice treatment feedback without describing it as catalog matching', () => {
     const progress = buildClinicalGenerationProgress({
+      channel: 'symptom',
       generation: { status: 'complete', readySections: [] },
       treatmentLoading: true,
       treatmentStates: {
@@ -63,6 +66,7 @@ describe('buildClinicalGenerationProgress', () => {
 
   it('uses chronic refill phases when review and medicine sections stream in', () => {
     const progress = buildClinicalGenerationProgress({
+      channel: 'chronic-refill',
       generation: {
         status: 'streaming',
         readySections: ['record_core', 'history_context', 'diagnoses', 'review_plan'],
@@ -79,8 +83,18 @@ describe('buildClinicalGenerationProgress', () => {
     ]);
   });
 
+  it('tracks refill progress while the HIS record is deferred', () => {
+    const templateRefill = buildClinicalGenerationProgress({
+      channel: 'chronic-refill', chronicRefillTemplateRecord: true,
+      generation: { status: 'streaming', readySections: ['diagnoses', 'review_plan', 'recommended_medicines'] },
+    });
+    expect(templateRefill.title).toBe('正在整理健康指导');
+    expect(templateRefill.stepText).toBe('第 4/4 步');
+  });
+
   it('shows real non-streaming task stages without fake timer progress', () => {
     const progress = buildClinicalGenerationProgress({
+      channel: 'chronic-refill',
       generation: {
         status: 'streaming',
         readySections: [],
@@ -97,6 +111,7 @@ describe('buildClinicalGenerationProgress', () => {
 
   it('keeps the bar label and fill aligned with the active final phase', () => {
     const progress = buildClinicalGenerationProgress({
+      channel: 'voice',
       generation: {
         status: 'streaming',
         readySections: ['record_core', 'history_context', 'diagnoses', 'recommendation_plan'],
@@ -117,6 +132,7 @@ describe('buildClinicalGenerationProgress', () => {
 
   it('ends the waiting state with a clear generation error', () => {
     const progress = buildClinicalGenerationProgress({
+      channel: 'chronic-refill',
       generation: {
         status: 'error',
         readySections: [],

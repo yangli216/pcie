@@ -105,25 +105,25 @@
 
     <!-- 复诊配药机会确认 -->
     <button
-      v-if="!analyzing && chronicRefillCandidate"
+      v-if="canResumeChronicRefill || (!analyzing && chronicRefillCandidate)"
       class="rc-refill-action"
       type="button"
-      :disabled="chronicRefillGenerating"
-      :title="chronicRefillCandidate.evidenceText"
+      :disabled="chronicRefillGenerating && !canResumeChronicRefill"
+      :title="canResumeChronicRefill ? '恢复本次复诊配药' : chronicRefillCandidate?.evidenceText"
       @click="confirmChronicRefill"
     >
       <span class="rc-refill-icon">
         <Icon :icon="chronicRefillGenerating ? 'lucide:loader-2' : 'mdi:pill'" size="15" />
       </span>
       <span class="rc-refill-copy">
-        <strong>{{ chronicRefillGenerating ? '正在生成配药病历' : '复诊配药' }}</strong>
-        <span>{{ chronicRefillSubtitle }}</span>
+        <strong>{{ canResumeChronicRefill ? '恢复复诊配药' : chronicRefillGenerating ? '正在生成配药病历' : '复诊配药' }}</strong>
+        <span>{{ canResumeChronicRefill ? '返回本次病历和诊疗方案' : chronicRefillSubtitle }}</span>
       </span>
       <Icon v-if="!chronicRefillGenerating" icon="lucide:chevron-right" size="15" />
     </button>
 
     <ChronicRefillScopeSelector
-      v-if="chronicScopeSelecting && chronicRefillCandidate"
+      v-if="!canResumeChronicRefill && chronicScopeSelecting && chronicRefillCandidate"
       :candidate="chronicRefillCandidate"
       @close="closeChronicScope"
       @submit="submitChronicRefill"
@@ -157,6 +157,7 @@ const props = defineProps<{
   analyzing?: boolean;
   chronicRefillCandidate?: ChronicRefillCandidate | null;
   chronicRefillGenerating?: boolean;
+  canResumeChronicRefill?: boolean;
   chronicScopeSelecting?: boolean;
   outpatientFollowUpContext?: HisOutpatientFollowUpContext | null;
   reportInterpretationVisits?: HisVisitRecord[];
@@ -169,6 +170,7 @@ const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'toggle-expand', expanded: boolean): void;
   (e: 'confirm-chronic-refill', selection: ChronicRefillSelection): void;
+  (e: 'resume-chronic-refill'): void;
   (e: 'chronic-scope-selecting', selecting: boolean): void;
   (e: 'confirm-report-assistant'): void;
   (e: 'open-patient-memory'): void;
@@ -264,6 +266,10 @@ function closeCapsule(): void {
 }
 
 function confirmChronicRefill() {
+  if (props.canResumeChronicRefill) {
+    emit('resume-chronic-refill');
+    return;
+  }
   trackClick('reception_chronic_refill_confirm', {
     diagnosis: props.chronicRefillCandidate?.diagnosis,
     medicationCount: props.chronicRefillCandidate?.medications.length,

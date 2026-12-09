@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 import type { Diagnosis, TreatmentRecommendation } from '@/types/consultation';
-import { useClinicalResultIntentReset } from './useClinicalResultIntentReset';
+import { buildClinicalResultIntentRecordSnapshot, useClinicalResultIntentReset } from './useClinicalResultIntentReset';
 
 describe('useClinicalResultIntentReset', () => {
+  it('keeps a chronic HIS template empty until its clinical evidence arrives', () => {
+    const input = { chronicRefillTemplateRecord: true as const, diagnoses: [{ name: '高血压' }] };
+    expect(buildClinicalResultIntentRecordSnapshot(input, true)).toMatchObject({
+      pastMedicalHistory: '', personalHistory: '', familyHistory: '', physicalExam: '', precautions: '',
+    });
+    expect(buildClinicalResultIntentRecordSnapshot({
+      ...input, outpatientRecord: { pastMedicalHistory: '曾因高血压就诊。', precautions: '请记录家庭血压。' },
+    }, true)).toMatchObject({ pastMedicalHistory: '曾因高血压就诊。', physicalExam: '', precautions: '请记录家庭血压。' });
+  });
+
   it('maps healthEducation into outpatient precautions when no explicit record value exists', () => {
     const precautions = ref('');
     const menstrualHistory = ref('');

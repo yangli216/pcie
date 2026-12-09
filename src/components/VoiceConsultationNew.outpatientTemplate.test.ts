@@ -5,9 +5,20 @@ import { OUTPATIENT_EMR_PROMPT_VERSION } from '@features/outpatient-emr/lib/outp
 import { syntheticFieldPolicy, syntheticReceipt } from '@/test/template-parsing/outpatientFieldPolicyFixture';
 import policyWire from '@/test/template-parsing/fixtures/outpatient-field-policy-wire.json';
 import * as snapshots from '@features/outpatient-emr/api/outpatientEmrTemplateSnapshotService';
-import { createApp, defineComponent, h, nextTick, ref, type App, type Ref } from 'vue';
+import { createApp, defineComponent, h, nextTick, ref, shallowRef, type App, type Ref, type VNode } from 'vue';
 import { createPinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+// @ts-expect-error Node built-ins are available in Vitest without a direct @types/node dependency.
+import { runInNewContext } from 'node:vm';
+import type MedHermes from '../../sdk/med-hermes-sdk';
+import sdkSource from '../../sdk/med-hermes-sdk.js?raw';
+import type { ViewType } from '@/constants/windowSizes';
+import type { AppPatient } from '@/types/appState';
+import { useEventListeners } from '@/composables/useEventListeners';
+import { useReceptionSessionController } from '@features/reception/model/useReceptionSessionController';
+import { useGeneratedClinicalResultSession } from '@features/consultation-result/model/useGeneratedClinicalResultSession';
+import * as receptionRisk from '@features/reception-risk';
+import ReceptionCapsule from '@features/reception/ui/ReceptionCapsule.vue';
 import {
   getVoiceConsultationCacheScope, getVoiceConsultationEditorSnapshot, persistVoiceConsultationCacheEntry, type VoiceEditorSnapshot,
 } from '@features/voice-consultation/model/voiceConsultationCache';
@@ -24,11 +35,13 @@ import { buildVoiceOutpatientEmrDocument, prepareVoiceOutpatientRecognitionTempl
 import { parseOutpatientEmrTemplate } from '@features/outpatient-emr/lib/outpatientEmrTemplate';
 import { hashOutpatientEmrTemplate } from '@features/outpatient-emr/lib/outpatientEmrWriteback';
 import { clearVoiceOutpatientEmrRecordDraftCache } from '@features/outpatient-emr/lib/voiceOutpatientEmrDraftCache';
+import { useVoiceOutpatientEmrWorkflow } from '@features/outpatient-emr/model/useVoiceOutpatientEmrWorkflow';
 import type { VoiceOutpatientEmrStartContext } from '@features/outpatient-emr/types';
 import internalMedicineHtml from '@/test/template-parsing/fixtures/his-internal-medicine-template.html?raw';
 import internalMedicineDefinition from '@/test/template-parsing/fixtures/his-internal-medicine-template.json?raw';
 import VoiceCapsule from '@features/voice-consultation/ui/VoiceCapsule.vue';
 import VoiceConsultationNew from './VoiceConsultationNew.vue';
+import ConsultationResultPage from '@features/consultation-result/ui/ConsultationResultPage.vue';
 
 const host = vi.hoisted(() => ({
   received: [] as Array<Record<string, any>>,
@@ -39,6 +52,7 @@ const host = vi.hoisted(() => ({
   diagnosis: vi.fn(),
   regenerate: vi.fn(),
 }));
+vi.mock('@tauri-apps/plugin-deep-link', () => ({ onOpenUrl: vi.fn(async () => vi.fn()) }));
 
 vi.mock('@tauri-apps/api/core', async original => ({
   ...await original<any>(),
@@ -66,6 +80,9 @@ vi.mock('@tauri-apps/plugin-store', async original => {
 vi.mock('@/services/his', async original => ({
   ...await original<any>(),
   getHisAdapter: () => ({
+    fetchPatientInfo: async () => null,
+    fetchPatientHistory: async () => null,
+    fetchOutpatientMedicalRecord: async () => null,
     fetchInstitutionMedicalItemsCatalog: host.examLabCatalog,
     fetchMedicalItemDetail: async () => null,
     fetchFrequencyDictionary: async () => [{ key: 'BID', text: '每日两次', execCount: 2 }],
@@ -90,6 +107,7 @@ vi.mock('@/services/his', async original => ({
 }));
 vi.mock('@/services/llm', async original => ({
   ...await original<any>(),
+  analyzePatientRisks: vi.fn(async () => []),
   chat: async (...args: any[]) => {
     if (args[4]?.traceContext?.scene === 'voice-consultation-diagnosis') return host.diagnosis(...args);
     if (args[4]?.traceContext?.scene === 'clinical-result-regeneration') return host.regenerate(...args);
@@ -146,6 +164,7 @@ beforeEach(() => {
   }
 });
 afterEach(async () => {
+  vi.unstubAllEnvs();
   app?.unmount();
   app = undefined;
   container?.remove();
@@ -212,6 +231,16 @@ function syntheticVoicePatient(visitId: string, gender: string) {
   } })!;
 }
 
+async function mountResultView(render: () => VNode): Promise<void> {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  app = createApp(defineComponent({ setup: () => render }));
+  app.use(createPinia());
+  app.provide('showToast', host.toast);
+  app.mount(container);
+  await settle();
+}
+
 async function mountResult(
   context: VoiceOutpatientEmrStartContext,
   factsReady: Ref<boolean> = ref(true),
@@ -276,10 +305,8 @@ async function mountResult(
     intentResult: intent, transcribedText: '合成同轮语音', savedAt: Date.now(),
     editorSnapshot: editorSnapshot && { ...editorSnapshot, consultationRoundId: 'SYN-VOICE-TPL-ROUND' },
   });
-  container = document.createElement('div');
-  document.body.appendChild(container);
   const closed = vi.fn();
-  app = createApp(defineComponent({ setup: () => () => capturing.value
+  await mountResultView(() => capturing.value
     ? h(VoiceCapsule, { onStop: () => { capturing.value = false; } })
     : h(VoiceConsultationNew, {
       initialPatientData: patient, intentResult: factsReady.value ? (options.failed?.value
@@ -288,11 +315,7 @@ async function mountResult(
       intentSource: options.reopenFromCache || editorSnapshot || options.legacyCache || options.cachedChapterTexts ? 'cache' : 'llm', channel: 'voice',
       consultationRoundId: 'SYN-VOICE-TPL-ROUND', voiceOutpatientEmrContext: context, onClose: closed,
       onCancel: options.onCancel, onRetryGeneration: options.onRetryGeneration,
-    }) }));
-  app.use(createPinia());
-  app.provide('showToast', host.toast);
-  app.mount(container);
-  await settle();
+    }));
   return closed;
 }
 
@@ -391,7 +414,644 @@ function cachedLab(row: ReturnType<typeof catalogLab>): TreatmentRecommendation 
     matchedItem: row, matchStatus: 'exact', selected: true, execDept: row.idDeptExec, insuranceType: '1' };
 }
 
+function chronicRefillIntent(record: ReturnType<typeof buildOutpatientRecord>): ClinicalResultInput {
+  return {
+    ...record, outpatientRecord: record, channel: 'chronic-refill',
+    allergyHistory: '', currentMedicationHistory: '', symptoms: [], negativeSymptoms: [],
+    diagnoses: [{ name: '高血压', code: 'I10', matchedItem: { id: 'SYN-DX', name: '高血压', code: 'I10' } }],
+    treatments: [], treatmentPlan: '', healthEducation: '',
+    recommendationPolicy: { autoFetchTreatments: false, allowTreatmentRefresh: false },
+    generation: { status: 'streaming', readySections: ['record_core', 'history_context', 'diagnoses', 'review_plan', 'recommended_medicines'] },
+  };
+}
+
+function chronicRefillPlan(record: ReturnType<typeof buildOutpatientRecord>) {
+  const result = chronicRefillIntent(record);
+  result.diagnoses.push({ name: '糖尿病', code: 'E11', matchedItem: { id: 'SYN-DM', name: '糖尿病', code: 'E11' } });
+  result.treatments = [{
+    type: 'medicine', name: '合成片', selected: true, sourceType: 'explicit', dosage: '1', dosageUnit: '片',
+    days: '7', frequency: '每日两次', frequencyKey: 'BID', route: '口服', usage: '餐后',
+    totalQty: '14', totalUnit: '片', spec: '5mg/片', totalManualEdited: true,
+    matchedItem: { id: 'SYN-PRIVATE-CATALOG-ID', name: '合成片', storeIds: ['SYN-STORE'] }, matchStatus: 'exact',
+  }];
+  return result;
+}
+
+async function mountChronicEntry() {
+  const view = ref<ViewType>('reception-capsule');
+  const patient = ref<AppPatient | null>(null);
+  const intent = shallowRef<ClinicalResultInput | null>(null);
+  const source = ref<'llm' | 'cache' | null>(null);
+  const round = ref<string | null>(null);
+  const closed = vi.fn();
+  let listeners!: ReturnType<typeof useEventListeners>;
+  const shell = defineComponent({ setup() {
+    const workflow = useVoiceOutpatientEmrWorkflow({ currentPatient: patient });
+    const reception = useReceptionSessionController(patient);
+    const session = useGeneratedClinicalResultSession({
+      intentResult: intent, intentSource: source, consultationRoundId: round,
+      resetCurrentSession: () => { intent.value = null; },
+      openResultView: async () => { view.value = 'voice-consultation'; },
+      cloneResult: value => JSON.parse(JSON.stringify(value)),
+    });
+    listeners = useEventListeners({
+      currentView: view, currentPatient: patient, isWorking: ref(true), showToast: host.toast,
+      receiveOutpatientEmrTemplate: workflow.receiveTemplate, bindChronicRefillTemplate: workflow.prepareChronicRefillTemplate,
+      prepareVoiceOutpatientEmr: workflow.prepareFromStartVoice, refreshVoiceOutpatientEmr: workflow.refreshTemplate,
+      clearVoiceOutpatientEmr: workflow.clear, receptionSession: reception, generatedClinicalResultSession: session,
+      appWindow: ref(null), transitioning: ref(false), isHovered: ref(false), hoveredBtnIndex: ref(-1), ringMenuRef: ref(null),
+      inpatientEmrRequest: ref(null), exiting: ref(false), resizeTimeoutRef: ref(null), handleWindowMove: vi.fn(),
+      persistCurrentWindowSize: vi.fn(), hasCachedVoiceResult: () => false, hasActiveVoiceResult: () => Boolean(intent.value),
+      resetVoiceSessionState: vi.fn(), clearVoiceConsultationCache: vi.fn(), clearMinimizedConsultationSessions: vi.fn(),
+      queueConsultationAssistTrigger: vi.fn(),
+      workMode: { enterWorkMode: vi.fn(), openReceptionCapsule: vi.fn(), resizeReceptionCapsule: vi.fn(), exitWork: vi.fn() },
+      navigation: {
+        openConsultation: vi.fn(), openVoiceConsultation: vi.fn(), openTreatmentPlan: vi.fn(), openOutpatientFollowUp: vi.fn(),
+        openReportInterpretation: vi.fn(), openInpatientEmr: vi.fn(), openDifferentialDiagnosis: vi.fn(),
+        startVoiceInteraction: async () => { view.value = 'voice-interaction'; },
+      },
+    });
+    return () => {
+      if (view.value === 'voice-consultation') return h(ConsultationResultPage, {
+        initialPatientData: patient.value ?? undefined, intentResult: intent.value, intentSource: source.value,
+        consultationRoundId: round.value, channel: intent.value?.channel,
+        voiceOutpatientEmrContext: intent.value?.channel === 'chronic-refill' ? workflow.chronicRefillContext.value : workflow.startContext.value,
+        onClose: closed,
+      });
+      if (view.value === 'voice-interaction') return h(VoiceCapsule);
+      return h(ReceptionCapsule, {
+        patientName: reception.patientName.value, gender: reception.patientGender.value, ageText: reception.patientAgeText.value,
+        risks: reception.risks.value, analyzing: reception.isAnalyzing.value,
+        chronicRefillCandidate: reception.chronicRefillCandidate.value, chronicRefillGenerating: reception.chronicRefillGenerating.value,
+        onConfirmChronicRefill: listeners.confirmChronicRefill,
+      });
+    };
+  } });
+  await mountResultView(() => h(shell));
+  await listeners.registerAllListeners();
+  onTestFinished(() => listeners.unregisterAllListeners());
+
+  const events: Record<string, string> = {
+    '/consultation/receive': 'receive-patient', '/consultation/start-voice': 'start-voice-consultation',
+    '/consultation/reference-feedback': 'consultation-reference-feedback',
+  };
+  const post = vi.fn(async (path: string, payload: unknown) => {
+    const event = events[path];
+    const callbacks = host.listeners.get(event);
+    if (!callbacks?.size) throw Error('No native event listener for ' + path);
+    for (const callback of callbacks) callback({ event, id: 1, payload: JSON.parse(JSON.stringify(payload)) });
+    return { status: 'success' };
+  });
+  const module = { exports: {} };
+  runInNewContext(sdkSource, { module, exports: module.exports, console });
+  const Sdk = module.exports as new () => MedHermes & {
+    _http: { post: typeof post };
+    _callWithFallback: (httpCall: () => Promise<unknown>) => Promise<unknown>;
+    _resumeEventChannelIfNeeded: () => void;
+    _ensureInteractionChannel: () => void;
+    _dispatchEnvelope: (envelope: unknown) => void;
+  };
+  const sdk = new Sdk();
+  sdk._http.post = post;
+  sdk._callWithFallback = call => call();
+  sdk._resumeEventChannelIfNeeded = vi.fn();
+  sdk._ensureInteractionChannel = vi.fn();
+  return { sdk, post, closed };
+}
+
 describe('voice result with an HIS outpatient template', () => {
+  it.each([
+    { channel: 'chronic-refill', withTemplate: true },
+    { channel: 'chronic-refill', withTemplate: false },
+    { channel: 'voice', withTemplate: true },
+  ] as const)('preserves $channel progress through the production result page with template = $withTemplate', async ({ channel, withTemplate }) => {
+    if (!withTemplate) vi.stubEnv('VITE_OUTPATIENT_EMR_TEMPLATE_MODE', 'fixed');
+    const context = fiveFieldTemplateContext(false);
+    const patient = syntheticVoicePatient(context.visitId, '男');
+    const record = buildOutpatientRecord({ chiefComplaint: '合成复诊主诉', historyOfPresentIllness: '合成病历内容' });
+    const result = shallowRef<ClinicalResultInput>({
+      ...chronicRefillIntent(record), channel,
+      generation: { status: 'streaming', readySections: ['record_core', 'history_context', 'diagnoses'] },
+    });
+    if (withTemplate) await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true);
+    await mountResultView(() => h(ConsultationResultPage, {
+      initialPatientData: patient, intentResult: result.value, intentSource: 'llm', channel: result.value.channel,
+      consultationRoundId: 'SYN-FIRST-PARTIAL', voiceOutpatientEmrContext: withTemplate ? context : null,
+    }));
+    const progress = () => container.querySelector('.generation-progress')!.textContent;
+    expect(container.querySelector('.has-voice-template') !== null).toBe(withTemplate);
+    if (channel === 'voice') {
+      expect(progress()).toContain('正在整理诊疗路由');
+      expect(progress()).not.toContain('复诊核查');
+      return;
+    }
+    expect(progress()).toContain('正在整理复诊核查');
+    expect(progress()).not.toContain('诊疗路由');
+    if (withTemplate) expect(recordText('主诉')).toBe('未记录');
+    result.value = { ...result.value, generation: {
+      status: 'streaming', readySections: [...result.value.generation!.readySections, 'review_plan'],
+    } };
+    await nextTick();
+    expect(progress()).toContain('正在整理用药方案');
+    expect(container.querySelector('.has-voice-template') !== null).toBe(withTemplate);
+  });
+
+  it('uses the template from a single startVoice after plain reception throughout capsule refill, review and SDK writeback', async () => {
+    const { visitId, template } = templateContext();
+    template.requestId = 'SYN-START-B-REQUEST';
+    template.templateId = 'SYN-START-B';
+    const paper = new DOMParser().parseFromString(template.templateHtml, 'text/html');
+    paper.querySelector('[data-id="article-chief"]')!.before(paper.querySelector('[data-id="article-history"]')!);
+    template.templateHtml = paper.body.innerHTML;
+    const record = buildOutpatientRecord({ chiefComplaint: '合成高血压复诊', historyOfPresentIllness: '本次复诊核实用药。' });
+    const plan = chronicRefillPlan(record);
+    const assess = vi.spyOn(receptionRisk, 'assessChronicRefillCandidate').mockReturnValue({
+      diagnosis: '高血压', diagnoses: ['高血压'], diagnosisGroups: ['高血压'], medications: [], chronicVisitCount: 1,
+      chronicVisits: [], diagnosisEvidenceText: '', medicationEvidenceText: '', evidenceText: '',
+    });
+    let finishGeneration!: () => void;
+    const generation = new Promise<void>(resolve => { finishGeneration = resolve; });
+    const generate = vi.spyOn(receptionRisk, 'generateChronicRefillRecord').mockImplementation(async (_patient, _scope, options) => {
+      options?.onPartial?.(plan);
+      await generation;
+      return plan;
+    });
+    onTestFinished(() => { assess.mockRestore(); generate.mockRestore(); });
+    let finishMapping!: (value: string) => void;
+    host.model.mockReturnValue(new Promise<string>(resolve => { finishMapping = resolve; }));
+
+    const { sdk, post, closed } = await mountChronicEntry();
+    const patient = { idPi: 'SYN-CAPSULE', idVis: visitId };
+    await sdk.receivePatient(patient.idPi, { idVis: visitId });
+    await vi.waitFor(() => expect(container.querySelector('.rc-refill-action')?.textContent).toContain('复诊配药'));
+    // A click may occur while the native start event is still loading the template.
+    const resolveSnapshot = vi.mocked(snapshots.resolveOutpatientEmrTemplateSnapshot);
+    const readSnapshot = resolveSnapshot.getMockImplementation()!;
+    let finishPreparation!: () => void;
+    const preparation = new Promise<void>(resolve => { finishPreparation = resolve; });
+    resolveSnapshot.mockImplementationOnce(async input => { await preparation; return readSnapshot(input); });
+    const voiceStart = { ...patient, naPi: '合成患者', sdSexText: '男', ageText: '55岁', outpatientEmr: template };
+    await sdk.startVoice(voiceStart);
+    await vi.waitFor(() => expect(resolveSnapshot).toHaveBeenCalledWith(expect.objectContaining({ templateId: template.templateId })));
+    container.querySelector<HTMLButtonElement>('.rc-refill-action')!.click();
+    expect(generate).not.toHaveBeenCalled();
+    finishPreparation();
+    await vi.waitFor(() => expect(recordLabels()).toEqual(['现病史：', '主诉：']));
+    expect(recordText('主诉')).toBe('未记录');
+    expect(recordText('现病史')).toBe('未记录');
+    const assertLocked = async () => {
+      recordLine('主诉').click();
+      await nextTick();
+      expect(container.querySelector('.vcn-left-panel [contenteditable="plaintext-only"]')).toBeNull();
+      expect(submit().disabled).toBe(true);
+      submit().click();
+      expect(host.received).toHaveLength(0);
+    };
+    await assertLocked();
+    expect(host.model).not.toHaveBeenCalled();
+    finishGeneration();
+    await vi.waitFor(() => expect(host.model).toHaveBeenCalledTimes(1));
+    await assertLocked();
+    finishMapping(JSON.stringify({ 主诉文本: record.chiefComplaint, 现病史文本: record.historyOfPresentIllness }));
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+
+    const edited = '高血压复诊续方，已核实现用药';
+    await editField('主诉文本', edited);
+    const secondary = Array.from(container.querySelectorAll<HTMLElement>('.vcn-diagnosis-item'))
+      .find(item => item.textContent?.includes('糖尿病'))!;
+    clickButton(secondary, '移除');
+    await vi.waitFor(() => expect(secondary.classList.contains('selected')).toBe(false));
+    const medicine = container.querySelector<HTMLButtonElement>('button[aria-label="将合成片移出方案"]')!;
+    medicine.click();
+    await vi.waitFor(() => expect(medicine.getAttribute('aria-pressed')).toBe('false'));
+    medicine.click();
+    await vi.waitFor(() => expect(medicine.getAttribute('aria-pressed')).toBe('true'));
+    expect(recordText('主诉')).toBe(edited);
+    expect(recordLabels()).toEqual(['现病史：', '主诉：']);
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    const payload = host.received[0];
+    expect(payload).toMatchObject({
+      visitId, requestId: template.requestId, resultType: 'record-confirmed',
+      templateMetadata: { templateId: template.templateId, templateHash: await hashOutpatientEmrTemplate(template.templateHtml, template.templateDefinition) },
+      fieldValues: { 主诉文本: edited, 现病史文本: record.historyOfPresentIllness },
+      diagList: [{ naDiag: '高血压' }], orderList: [{ idSrv: 'SYN-PRIVATE-CATALOG-ID', naSrv: '合成片', amount: 14 }],
+    });
+    expect(payload).not.toHaveProperty('templateBindingSource');
+    const saved = vi.fn();
+    sdk.on('record-confirmed', saved);
+    sdk._dispatchEnvelope({ event: { id: 'SYN-CAPSULE-SAVE', type: 'record-confirmed', consultationId: visitId, payload } });
+    expect(saved).toHaveBeenCalledExactlyOnceWith(payload);
+    await sdk.sendFeedback(template.requestId, 'success', '合成 HIS 保存成功');
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+    expect(post.mock.calls.slice(0, 2)).toEqual([
+      ['/consultation/receive', patient], ['/consultation/start-voice', voiceStart],
+    ]);
+    expect(post.mock.calls.map(([path]) => path)).toEqual([
+      '/consultation/receive', '/consultation/start-voice', '/consultation/reference-feedback',
+    ]);
+    expect(generate).toHaveBeenCalledOnce();
+    expect(host.model).toHaveBeenCalledOnce();
+  });
+
+  it('shows the empty HIS document during streaming and template mapping, then writes reviewed fields', async () => {
+    const context = fiveFieldTemplateContext(true);
+    const paper = new DOMParser().parseFromString(context.template.templateHtml, 'text/html');
+    paper.querySelector('[data-id="article-chief"]')!.before(paper.querySelector('[data-id="article-history"]')!);
+    context.template.templateHtml = paper.body.innerHTML;
+    await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true);
+    const patient = syntheticVoicePatient(context.visitId, '男');
+    const record = buildOutpatientRecord({
+      chiefComplaint: '高血压复诊配药', historyOfPresentIllness: '既往确诊高血压，本次复诊配药。',
+      pastMedicalHistory: '有高血压病史。', physicalExam: '体温38.7℃。', familyHistory: '父亲有高血压史。',
+      chronicFollowUp: true,
+    });
+    const result = shallowRef(chronicRefillIntent(record));
+    let finishMapping!: (value: string) => void;
+    host.model.mockReturnValue(new Promise<string>(resolve => { finishMapping = resolve; }));
+    await mountResultView(() => h(VoiceConsultationNew, {
+      initialPatientData: patient, intentResult: result.value, channel: 'chronic-refill', intentSource: 'llm',
+      consultationRoundId: 'SYN-CHRONIC-ROUND', voiceOutpatientEmrContext: context,
+    }));
+
+    const panel = container.querySelector<HTMLElement>('.vcn-left-panel')!;
+    const expectReadonlyPreview = async () => {
+      expect(recordLabels().slice(0, 2)).toEqual(['现病史：', '主诉：']);
+      expect(recordText('主诉')).toBe('未记录');
+      expect(recordText('现病史')).toBe('未记录');
+      expect(panel.textContent).not.toContain('38.7');
+      expect(panel.textContent).not.toContain('父亲有高血压史');
+      recordLine('主诉').click();
+      await nextTick();
+      expect(panel.querySelector('[contenteditable="plaintext-only"], [contenteditable="true"]')).toBeNull();
+      expect(submit().disabled).toBe(true);
+      submit().click();
+      expect(host.received).toEqual([]);
+    };
+    expect(container.textContent).toContain('正在整理健康指导');
+    await expectReadonlyPreview();
+    expect(host.model).not.toHaveBeenCalled();
+
+    const advice = '记录家庭血压，复诊时带上测量记录。';
+    result.value = {
+      ...result.value, healthEducation: advice, outpatientRecord: { ...record, precautions: advice },
+      generation: { status: 'streaming', readySections: [...result.value.generation!.readySections, 'record_extra'] },
+    };
+    await nextTick();
+    expect(panel.textContent).not.toContain(advice);
+    result.value = { ...result.value, generation: { ...result.value.generation!, status: 'complete' } };
+    await vi.waitFor(() => expect(host.model).toHaveBeenCalled());
+    await expectReadonlyPreview();
+
+    finishMapping(JSON.stringify({ 主诉文本: record.chiefComplaint, 现病史文本: record.historyOfPresentIllness }));
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    expect(recordText('主诉')).toBe(record.chiefComplaint);
+    expect(recordLabels().slice(0, 2)).toEqual(['现病史：', '主诉：']);
+    expect(recordLabels()).toContain('注意事项及宣教：');
+    await editField('主诉文本', '高血压复诊续方，已核实');
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0]).toMatchObject({
+      requestId: context.template.requestId, resultType: 'record-confirmed',
+      templateMetadata: { templateId: context.template.templateId },
+      fieldValues: { 主诉文本: '高血压复诊续方，已核实', 现病史文本: record.historyOfPresentIllness },
+    });
+  });
+
+  it.each(['receivePatient', 'startVoice'] as const)('uses the template from %s for the first chronic preview, editing and writeback', async (entry) => {
+    const previous = templateContext();
+    const patient = ref(syntheticVoicePatient(previous.visitId, '男'));
+    const workflow = useVoiceOutpatientEmrWorkflow({ currentPatient: patient });
+    const patientInfo = { idPi: patient.value.idPi, idVis: previous.visitId };
+    await workflow.prepareFromStartVoice({ ...patientInfo, outpatientEmr: previous.template });
+    const next = {
+      templateId: 'SYN-REFILL-HISTORY', templateName: '合成慢病史单章', requestId: 'SYN-REFILL-REQUEST',
+      targetFieldIds: ['既往史文本'],
+      templateHtml: '<section data-id="past" data-name="既往史" data-article="既往史">'
+        + '<span data-id="既往史文本" data-name="既往史文本" data-type="text" data-readonly="false"></span></section>',
+      templateDefinition: JSON.stringify([{ ID: 'past', NAME: '既往史', ARTICLE: '既往史',
+        eles: [{ ID: '既往史文本', NAME: '既往史文本', TYPE: 'text', READONLY: false, TEXT: '', VALUE: '' }] }]),
+    };
+    const payload = { ...patientInfo, outpatientEmr: next };
+    if (entry === 'receivePatient') workflow.receiveTemplate(patientInfo.idPi!, payload);
+    else await workflow.prepareFromStartVoice(payload);
+    expect(await workflow.prepareChronicRefillTemplate(true)).toBe('his-template');
+
+    const record = buildOutpatientRecord({
+      chiefComplaint: '复诊配药', historyOfPresentIllness: '本次复诊核实用药。', pastMedicalHistory: '既往高血压。', chronicFollowUp: true,
+    });
+    const result = shallowRef(chronicRefillIntent(record));
+    await mountResultView(() => h(VoiceConsultationNew, {
+      initialPatientData: patient.value, channel: 'chronic-refill', consultationRoundId: 'SYN-REFILL-ROUND',
+      intentResult: result.value, intentSource: 'llm', voiceOutpatientEmrContext: workflow.chronicRefillContext.value,
+    }));
+    await vi.waitFor(() => expect(recordLabels()).toEqual(['既往史：']));
+    expect(recordText('既往史')).toBe('未记录');
+    expect(submit().disabled).toBe(true);
+    expect(host.model).not.toHaveBeenCalled();
+
+    host.model.mockResolvedValue(JSON.stringify({ 既往史文本: record.pastMedicalHistory }));
+    result.value = { ...result.value, generation: { status: 'complete', readySections: [] } };
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    expect(recordLabels()).toEqual(['既往史：']);
+    await editField('既往史文本', '医生已核实高血压病史。');
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0]).toMatchObject({
+      requestId: next.requestId, templateMetadata: { templateId: next.templateId },
+    });
+    expect(host.received[0].fieldValues).toEqual({ 既往史文本: '医生已核实高血压病史。' });
+    expect(host.received[0].templateBindingSource).toBe(entry === 'receivePatient' ? 'reception' : undefined);
+  });
+
+  it('drops the previous chronic preview and its late field mapping when the visit changes', async () => {
+    const first = templateContext();
+    const second = templateContext();
+    second.visitId = 'SYN-SECOND-VISIT';
+    second.template.requestId = 'SYN-SECOND-REQUEST';
+    const paper = new DOMParser().parseFromString(second.template.templateHtml, 'text/html');
+    paper.querySelector('[data-id="article-chief"]')!.before(paper.querySelector('[data-id="article-history"]')!);
+    second.template.templateHtml = paper.body.innerHTML;
+    await prepareVoiceOutpatientRecognitionTemplate(first, [], () => true);
+    await prepareVoiceOutpatientRecognitionTemplate(second, [], () => true);
+    const firstRecord = buildOutpatientRecord({ chiefComplaint: '首次合成慢病复诊', historyOfPresentIllness: '本轮核实用药。' });
+    const nextRecord = buildOutpatientRecord({ chiefComplaint: '另次合成慢病复诊', historyOfPresentIllness: '本轮复查血压。' });
+    const active = shallowRef(first);
+    const result = shallowRef<ClinicalResultInput | null>(chronicRefillIntent(firstRecord));
+    let finishFirst!: (value: string) => void;
+    host.model.mockReturnValue(new Promise<string>(resolve => { finishFirst = resolve; }));
+    await mountResultView(() => h(VoiceConsultationNew, {
+      initialPatientData: syntheticVoicePatient(active.value.visitId, '男'),
+      intentResult: result.value, channel: 'chronic-refill', intentSource: 'llm',
+      consultationRoundId: active.value.visitId, voiceOutpatientEmrContext: active.value,
+    }));
+    const panel = container.querySelector<HTMLElement>('.vcn-left-panel')!;
+    expect(recordLabels()).toEqual(['主诉：', '现病史：']);
+    expect(recordText('主诉')).toBe('未记录');
+    const firstResult = result.value!;
+    result.value = { ...firstResult, generation: { ...firstResult.generation!, status: 'complete' } };
+    await vi.waitFor(() => expect(host.model).toHaveBeenCalled());
+    active.value = second;
+    result.value = null;
+    await nextTick();
+    expect(panel.textContent).not.toContain(firstRecord.chiefComplaint);
+    result.value = chronicRefillIntent(nextRecord);
+    await vi.waitFor(() => expect(recordLabels()).toEqual(['现病史：', '主诉：']));
+    finishFirst(JSON.stringify({ 主诉文本: '旧模板迟到结果' }));
+    await settle();
+    expect(recordText('主诉')).toBe('未记录');
+    expect(panel.textContent).not.toContain(nextRecord.chiefComplaint);
+    expect(panel.textContent).not.toContain(firstRecord.chiefComplaint);
+    expect(panel.textContent).not.toContain('旧模板迟到结果');
+    expect(submit().disabled).toBe(true);
+  });
+
+  it.each([true, false])('preserves the suspended refill editor and the original pending writeback (HIS template %s)', async withTemplate => {
+    if (!withTemplate) vi.stubEnv('VITE_OUTPATIENT_EMR_TEMPLATE_MODE', 'fixed');
+    const context = templateContext();
+    const patient = syntheticVoicePatient(context.visitId, '男');
+    const record = buildOutpatientRecord({ chiefComplaint: '合成慢病复诊', historyOfPresentIllness: '核对本次用药。' });
+    const result = shallowRef(chronicRefillPlan(record));
+    const suspended = ref(false);
+    const closed = vi.fn();
+    const round = 'SYN-SUSPENDED-REFILL';
+    if (withTemplate) await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true);
+    host.model.mockResolvedValue(JSON.stringify({ 主诉文本: record.chiefComplaint, 现病史文本: record.historyOfPresentIllness }));
+    await mountResultView(() => h(ConsultationResultPage, {
+      initialPatientData: patient, intentResult: result.value, intentSource: 'llm', channel: 'chronic-refill',
+      consultationRoundId: round, voiceOutpatientEmrContext: withTemplate ? context : null, suspended: suspended.value,
+      onClose: closed,
+    }));
+    const root = container.querySelector<HTMLElement>('.voice-consultation-new')!;
+    suspended.value = true;
+    await nextTick();
+    expect(root.style.display).toBe('none');
+    result.value = { ...result.value, generation: { ...result.value.generation!, status: 'complete' } };
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    suspended.value = false;
+    await nextTick();
+    expect(root.style.display).not.toBe('none');
+    // A template paragraph commits on blur. Collapse while the caret is still inside it.
+    recordLine('主诉').click();
+    await nextTick();
+    const input = container.querySelector<HTMLElement>('.vcn-left-panel [contenteditable="plaintext-only"]')!;
+    input.focus();
+    input.innerText = '医生修改后的慢病主诉';
+    input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    suspended.value = true;
+    await nextTick();
+    suspended.value = false;
+    await nextTick();
+    expect(recordText('主诉')).toBe('医生修改后的慢病主诉');
+    const medication = container.querySelector<HTMLButtonElement>('button[aria-label="将合成片移出方案"]')!;
+    medication.click();
+    await nextTick();
+    const scope = container.querySelector<HTMLButtonElement>('.writeback-scope-trigger')!;
+    scope.click(); await nextTick();
+    const diagnosis = Array.from(container.querySelectorAll<HTMLButtonElement>('.writeback-scope-check-row'))
+      .find(row => row.textContent?.includes('诊断') && row.getAttribute('aria-checked') === 'true')!;
+    diagnosis.click(); await nextTick();
+    scope.click(); await nextTick();
+
+    clickButton(container, '补充说明'); await nextTick();
+    const supplement = () => document.querySelector<HTMLTextAreaElement>('.supplement-textarea');
+    supplement()!.value = '尚未提交的补充文字';
+    supplement()!.dispatchEvent(new Event('input', { bubbles: true }));
+    suspended.value = true;
+    await nextTick();
+    expect(supplement()).toBeNull();
+    suspended.value = false;
+    await nextTick();
+    expect(supplement()!.value).toBe('尚未提交的补充文字');
+    document.querySelector<HTMLButtonElement>('.supplement-dialog [aria-label="关闭"]')!.click();
+    await nextTick();
+    expect(recordText('主诉')).toBe('医生修改后的慢病主诉');
+    expect(medication.getAttribute('aria-pressed')).toBe('false');
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    const payload = host.received[0];
+    expect(payload).toMatchObject({ writebackScope: { includeDiagnosis: false }, orderList: [] });
+    expect(payload).not.toHaveProperty('diagList');
+    if (withTemplate) expect(payload).toMatchObject({ requestId: context.template.requestId, fieldValues: { 主诉文本: '医生修改后的慢病主诉' } });
+    suspended.value = true; await nextTick();
+    await feedback('SYN-WRONG-REQUEST', context.visitId);
+    await feedback(payload.requestId, context.visitId, 'pending');
+    suspended.value = false; await nextTick();
+    expect(submit().disabled).toBe(true);
+    expect(closed).not.toHaveBeenCalled();
+    submit().click();
+    suspended.value = true; await nextTick();
+    await feedback(payload.requestId, context.visitId);
+    expect(closed).toHaveBeenCalledExactlyOnceWith(round);
+    expect(host.received).toHaveLength(1);
+    expect(host.model).toHaveBeenCalledTimes(withTemplate ? 1 : 0);
+    expect(getVoiceConsultationEditorSnapshot(patient)).toBeNull();
+  });
+
+  it('keeps the completed chronic template while the doctor edits, selects diagnoses and changes the medication plan', async () => {
+    const context = templateContext();
+    const patient = syntheticVoicePatient(context.visitId, '男');
+    await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true);
+    const record = buildOutpatientRecord({ chiefComplaint: '高血压复诊配药', historyOfPresentIllness: '既往确诊高血压。' });
+    const result = chronicRefillPlan(record);
+    result.generation = { ...result.generation!, status: 'complete' };
+    host.model.mockResolvedValue(JSON.stringify({ 主诉文本: record.chiefComplaint, 现病史文本: record.historyOfPresentIllness }));
+    await mountResultView(() => h(VoiceConsultationNew, {
+      initialPatientData: patient, intentResult: result, intentSource: 'llm', channel: 'chronic-refill',
+      consultationRoundId: 'SYN-CHRONIC-EDIT', voiceOutpatientEmrContext: context,
+    }));
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    expect(host.model).toHaveBeenCalledTimes(1);
+    const input = JSON.parse(host.model.mock.calls[0][0][1].content.split('\n')[1]);
+    expect(input.recordContext.structuredFacts.diagnoses.map((item: { name: string }) => item.name)).toEqual(['高血压', '糖尿病']);
+    expect(input.recordContext.structuredFacts.orders).toMatchObject([{ name: '合成片' }]);
+    const originalHistoryLine = recordLine('现病史');
+
+    await editField('主诉文本', '高血压复诊，已核实现用药');
+    await settle();
+    expect(host.model).toHaveBeenCalledTimes(1);
+    const diagnosis = Array.from(container.querySelectorAll<HTMLElement>('.vcn-diagnosis-item'))
+      .find(item => item.textContent?.includes('糖尿病'))!;
+    expect(diagnosis.classList.contains('selected')).toBe(true);
+    clickButton(diagnosis, '移除');
+    await settle();
+    expect(diagnosis.classList.contains('selected')).toBe(false);
+    expect(host.model).toHaveBeenCalledTimes(1);
+    const medication = container.querySelector<HTMLButtonElement>('button[aria-label="将合成片移出方案"]')!;
+    expect(medication).not.toBeNull();
+    medication.click();
+    await settle();
+    expect(medication.getAttribute('aria-pressed')).toBe('false');
+    medication.click();
+    await vi.waitFor(() => expect(medication.getAttribute('aria-pressed')).toBe('true'));
+    expect(host.model).toHaveBeenCalledTimes(1);
+    medication.click();
+    await nextTick();
+    expect(medication.getAttribute('aria-pressed')).toBe('false');
+    expect(host.model).toHaveBeenCalledTimes(1);
+    expect(recordLine('现病史')).toBe(originalHistoryLine);
+    expect(recordText('主诉')).toBe('高血压复诊，已核实现用药');
+    expect(submit().disabled).toBe(false);
+    submit().click();
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0]).toMatchObject({
+      requestId: context.template.requestId, fieldValues: { 主诉文本: '高血压复诊，已核实现用药' },
+      diagList: [{ naDiag: '高血压' }], orderList: [],
+    });
+    expect(host.model).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['streaming', 'error'] as const)('keeps interrupted chronic template sections empty and read-only when opened as %s', async (status) => {
+    const context = fiveFieldTemplateContext(false);
+    const patient = syntheticVoicePatient(context.visitId, '男');
+    const record = buildOutpatientRecord({ chiefComplaint: '中断前已到达的慢病主诉', historyOfPresentIllness: '中断前已到达的复诊史。' });
+    const result = shallowRef(chronicRefillIntent(record));
+    result.value.generation = { ...result.value.generation!, status };
+    await mountResultView(() => h(VoiceConsultationNew, {
+      initialPatientData: patient, intentResult: result.value, intentSource: 'llm', channel: 'chronic-refill',
+      consultationRoundId: 'SYN-INTERRUPTED', voiceOutpatientEmrContext: context,
+    }));
+    if (status === 'streaming') {
+      await vi.waitFor(() => expect(recordText('主诉')).toBe('未记录'));
+      result.value = { ...result.value, generation: { ...result.value.generation!, status: 'error' } };
+    }
+    await settle();
+    await vi.waitFor(() => expect(recordText('主诉')).toBe('未记录'));
+    recordLine('主诉').click();
+    await nextTick();
+    expect(container.querySelector('.vcn-left-panel [contenteditable="plaintext-only"]')).toBeNull();
+    expect(submit().disabled).toBe(true);
+    expect(host.model).not.toHaveBeenCalled();
+  });
+
+  it('keeps reviewed chapters and a single analysis while editing a chronic result with 29 selected source fields', async () => {
+    const context = templateContext();
+    const targetFieldIds = [
+      '主诉文本', '持续时间', '时间单位', '呕吐标志', '腹泻标志', '诱因', '胃纳', '夜寐',
+      '手术史标志', '输血史标志', '过敏史标志', '肝炎史标志', '结核史标志', '疟疾史标志', '高血压病史标志',
+      '糖尿病史标志', '肝炎史补充', '疟疾史补充', '高血压病史补充', '输血史补充',
+      '体温', '脉搏', '收缩压', '舒张压', '辅助检查结果文本', '西医诊断', '医嘱其他补充', '注意事项文本', '医师签名时间',
+    ];
+    const source = new DOMParser().parseFromString(internalMedicineHtml, 'text/html');
+    source.querySelector('[data-id="疟疾史补充"]')!.setAttribute('hidden', '');
+    Object.assign(context.template, {
+      templateHtml: source.body.innerHTML, templateDefinition: internalMedicineDefinition, targetFieldIds,
+    });
+    const prepared = await prepareVoiceOutpatientRecognitionTemplate(context, [], () => true);
+    const modelIds = prepared!.fields.map(field => field.id).sort();
+    expect(targetFieldIds).toHaveLength(29);
+    expect(modelIds).not.toContain('疟疾史补充');
+    expect(modelIds.length).toBeLessThan(targetFieldIds.length);
+    const patient = syntheticVoicePatient(context.visitId, '男');
+    const record = buildOutpatientRecord({ chiefComplaint: '本轮高血压配药', historyOfPresentIllness: '合成复诊依据。' });
+    const round = ref('SYN-29-FIRST');
+    const result = shallowRef(chronicRefillIntent(record));
+    result.value.diagnoses.push({ name: '糖尿病', code: 'E11', matchedItem: { id: 'SYN-29-DM', name: '糖尿病', code: 'E11' } });
+    host.model.mockResolvedValue(JSON.stringify({ 主诉文本: record.chiefComplaint, 持续时间: '2', 时间单位: '天' }));
+    await mountResultView(() => h(VoiceConsultationNew, {
+      initialPatientData: patient, intentResult: result.value, intentSource: 'llm', channel: 'chronic-refill',
+      consultationRoundId: round.value, voiceOutpatientEmrContext: context,
+    }));
+    expect(recordText('主诉')).toBe('未记录');
+    expect(host.model).not.toHaveBeenCalled();
+    result.value = { ...result.value, generation: { ...result.value.generation!, status: 'complete' } };
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    const modelInput = JSON.parse(host.model.mock.calls[0][0][1].content.split('\n')[1]);
+    expect(modelInput.template.fields.map((field: { id: string }) => field.id).sort()).toEqual(modelIds);
+    const unchangedChapter = recordLine('现病史');
+    await editField('主诉', '医生已核对本轮慢病主诉');
+    const diagnosis = Array.from(container.querySelectorAll<HTMLElement>('.vcn-diagnosis-item'))
+      .find(item => item.textContent?.includes('糖尿病'))!;
+    clickButton(diagnosis, '移除');
+    await settle();
+    expect(recordLine('现病史')).toBe(unchangedChapter);
+    expect(recordText('主诉')).toBe('医生已核对本轮慢病主诉');
+    expect(submit().disabled).toBe(false);
+    expect(host.model).toHaveBeenCalledOnce();
+    const nextRecord = buildOutpatientRecord({ chiefComplaint: '下一轮合成复诊', historyOfPresentIllness: '下一轮复诊史。' });
+    round.value = 'SYN-29-SECOND';
+    result.value = chronicRefillIntent(nextRecord);
+    await settle();
+    expect(recordText('主诉')).toBe('未记录');
+    expect(container.textContent).not.toContain('医生已核对本轮慢病主诉');
+    expect(submit().disabled).toBe(true);
+    expect(host.model).toHaveBeenCalledOnce();
+  });
+
+  it('maps only the edited compound chapter of a completed chronic refill', async () => {
+    const context = fiveFieldTemplateContext(false, '收缩压');
+    const patient = syntheticVoicePatient(context.visitId, '男');
+    const record = buildOutpatientRecord({ chiefComplaint: '高血压复诊配药', historyOfPresentIllness: '既往确诊高血压。' });
+    const result = chronicRefillIntent(record);
+    result.generation = { ...result.generation!, status: 'complete' };
+    host.model.mockResolvedValueOnce(JSON.stringify({ 主诉文本: record.chiefComplaint, 收缩压: '120', 其他体格检查: '双肺呼吸音清。' }));
+    await mountResultView(() => h(VoiceConsultationNew, {
+      initialPatientData: patient, intentResult: result, intentSource: 'llm', channel: 'chronic-refill',
+      consultationRoundId: 'SYN-CHRONIC-EXAM', voiceOutpatientEmrContext: context,
+    }));
+    await vi.waitFor(() => expect(submit().disabled).toBe(false));
+    expect(host.model).toHaveBeenCalledTimes(1);
+
+    let finishMapping!: (text: string) => void;
+    host.model.mockReturnValue(new Promise<string>(resolve => { finishMapping = resolve; }));
+    const exam = '收缩压128mmHg，双肺呼吸音粗。';
+    await editField('体格检查', exam);
+    await vi.waitFor(() => expect(host.model).toHaveBeenCalledTimes(2));
+    const input = JSON.parse(host.model.mock.calls[1][0][1].content.split('\n')[1]);
+    expect(input.recordContext).toMatchObject({ chapterId: 'exam', recordText: exam });
+    expect(input.template.fields.map((field: { id: string }) => field.id).sort()).toEqual(['其他体格检查', '收缩压']);
+    expect(recordText('体格检查')).toBe(exam);
+    submit().click();
+    await settle();
+    expect(host.received).toHaveLength(0);
+    finishMapping(JSON.stringify({ 收缩压: '128', 其他体格检查: '双肺呼吸音粗。' }));
+    await vi.waitFor(() => expect(host.received).toHaveLength(1));
+    expect(host.received[0].fieldValues).toMatchObject({ 主诉文本: record.chiefComplaint, 收缩压: '128', 其他体格检查: '双肺呼吸音粗。' });
+    expect(host.model).toHaveBeenCalledTimes(2);
+  });
+
   it('reopens the same completed field generation and submits it without another model call', async () => {
     const context = familyTemplateContext();
     await mountResult(context, ref(true), ref(false), [], undefined, '男', [], { legacyCache: true, seedVoiceCache: true });
@@ -1012,7 +1672,7 @@ describe('voice result with an HIS outpatient template', () => {
     expect(closed).not.toHaveBeenCalled();
     await feedback(payload.requestId);
     await feedback(payload.requestId);
-    expect(closed).toHaveBeenCalledTimes(1);
+    expect(closed).toHaveBeenCalledExactlyOnceWith();
   });
 
   it('renders the current source chapters for a female patient when a restored result lacks a chapter document', async () => {

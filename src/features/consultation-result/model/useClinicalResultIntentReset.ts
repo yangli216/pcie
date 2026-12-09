@@ -3,10 +3,12 @@ import type { Diagnosis, TreatmentRecommendation } from '@/types/consultation';
 import { completeGeneratedPrecautions } from '../../clinical-result/precautionsFollowUp';
 import {
   buildOutpatientRecord,
+  buildTemplateSourceRecord,
   type OutpatientRecord,
 } from '../../clinical-result/outpatientRecord';
 
 export interface ClinicalResultIntentRecordInput {
+  chronicRefillTemplateRecord?: true;
   chiefComplaint?: string;
   historyOfPresentIllness?: string;
   pastMedicalHistory?: string;
@@ -63,7 +65,16 @@ export interface ClinicalResultIntentResetOptions {
 export function buildClinicalResultIntentRecordSnapshot(
   input: ClinicalResultIntentRecordInput,
   chronicFollowUp = false,
+  useHisTemplate = false,
 ): ClinicalResultIntentResetRecordSnapshot {
+  if (useHisTemplate || (chronicFollowUp && input.chronicRefillTemplateRecord)) {
+    const record = buildTemplateSourceRecord(input.outpatientRecord ?? input);
+    return {
+      ...record,
+      menstrualHistory: record.menstrualHistory ?? '',
+      maritalReproductiveHistory: record.maritalReproductiveHistory ?? '',
+    };
+  }
   const outpatientRecord = buildOutpatientRecord({
     chronicFollowUp,
     chiefComplaint: input.outpatientRecord?.chiefComplaint || input.chiefComplaint || '',
@@ -93,7 +104,7 @@ export function buildClinicalResultIntentRecordSnapshot(
 }
 
 export function useClinicalResultIntentReset(options: ClinicalResultIntentResetOptions) {
-  function resetForIntent(input: ClinicalResultIntentRecordInput, chronicFollowUp = false): void {
+  function resetForIntent(input: ClinicalResultIntentRecordInput, chronicFollowUp = false, useHisTemplate = false): void {
     options.suppressDiagnosisTreatmentRefetch.value = true;
 
     options.resetTreatmentEditorState();
@@ -108,7 +119,7 @@ export function useClinicalResultIntentReset(options: ClinicalResultIntentResetO
     options.treatments.value = [];
     options.resetFirstUserLogSnapshot();
 
-    const snapshot = buildClinicalResultIntentRecordSnapshot(input, chronicFollowUp);
+    const snapshot = buildClinicalResultIntentRecordSnapshot(input, chronicFollowUp, useHisTemplate);
     options.setInitialRecordSnapshot(snapshot);
     options.chiefComplaint.value = snapshot.chiefComplaint;
     options.historyOfPresentIllness.value = snapshot.historyOfPresentIllness;

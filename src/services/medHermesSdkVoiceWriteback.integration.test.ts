@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // @ts-expect-error Node built-ins are available in Vitest without a direct @types/node dependency.
 import { runInNewContext } from 'node:vm';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import sdkSource from '../../sdk/med-hermes-sdk.js?raw';
 import html from '@/test/template-parsing/fixtures/his-internal-medicine-template.html?raw';
 import definition from '@/test/template-parsing/fixtures/his-internal-medicine-template.json?raw';
@@ -22,18 +22,17 @@ const template: VoiceOutpatientEmrTemplateInput = {
 
 interface TestSdk {
   startVoice(patient?: { idPi: string; idVis?: string; outpatientEmr?: VoiceOutpatientEmrTemplateInput }): Promise<unknown>;
+  receivePatient(patientId: string, optionalInfo?: { idVis?: string; outpatientEmr?: VoiceOutpatientEmrTemplateInput }): Promise<unknown>;
   stop(): Promise<unknown>;
   on(type: string, callback: (data: unknown) => void): void;
   _http: { post(path: string, data: unknown): Promise<unknown> };
+  _callWithFallback: (httpCall: () => Promise<unknown>) => Promise<unknown>;
   _resumeEventChannelIfNeeded(): void;
   _ensureInteractionChannel(): void;
   _dispatchEnvelope(envelope: unknown): void;
 }
 
-async function dispatchToHis(
-  source: VoiceOutpatientEmrTemplateInput, payload: OutpatientEmrRecordConfirmedPayload,
-  repeatEntry = false,
-) {
+function createSdk() {
   const module = { exports: {} };
   runInNewContext(sdkSource, { module, exports: module.exports, console });
   const Sdk = module.exports as new () => TestSdk;
@@ -41,6 +40,14 @@ async function dispatchToHis(
   sdk._http.post = vi.fn().mockResolvedValue({ status: 'success' });
   sdk._resumeEventChannelIfNeeded = vi.fn();
   sdk._ensureInteractionChannel = vi.fn();
+  return sdk;
+}
+
+async function dispatchToHis(
+  source: VoiceOutpatientEmrTemplateInput, payload: OutpatientEmrRecordConfirmedPayload,
+  repeatEntry = false,
+) {
+  const sdk = createSdk();
   const patient = { idPi: 'SYN-WIRE-PATIENT', idVis: visitId, outpatientEmr: source };
   await sdk.startVoice(patient);
   expect(sdk._http.post).toHaveBeenCalledWith('/consultation/start-voice', patient);
@@ -210,5 +217,115 @@ describe('voice template writeback delivered through the distributed HIS SDK', (
       chapters.map(chapter => [chapter.id, chapter.field]),
     );
     await dispatchToHis(source, payload);
+  });
+});
+
+describe('reception template writeback delivered through the distributed HIS SDK', () => {
+  const patientId = 'SYN-RECEPTION';
+  const receipt = { ...template, targetFieldIds: ['主诉文本'] };
+  const voice = { ...receipt, requestId: 'SYN-VOICE', templateId: 'SYN-VOICE-TEMPLATE' };
+  let receiptResult: OutpatientEmrRecordConfirmedPayload;
+  let voiceResult: OutpatientEmrRecordConfirmedPayload;
+  beforeAll(async () => {
+    const values = { 主诉文本: '合成慢病复诊' };
+    const reviewed = { chiefComplaint: values.主诉文本 };
+    receiptResult = await buildVoicePayload(receipt, values, reviewed, values);
+    voiceResult = await buildVoicePayload(voice, values, reviewed, values);
+  });
+
+  function observe() {
+    const sdk = createSdk();
+    sdk._callWithFallback = httpCall => httpCall();
+    const confirmed = vi.fn();
+    const error = vi.fn();
+    sdk.on('record-confirmed', confirmed);
+    sdk.on('error', error);
+    let eventId = 0;
+    function dispatch(payload: Record<string, unknown>) {
+      sdk._dispatchEnvelope({ event: {
+        id: 'SYN-RECEPTION-' + ++eventId, consultationId: visitId, type: 'record-confirmed', payload,
+      } });
+    }
+    return { sdk, confirmed, error, dispatch };
+  }
+
+  it('accepts the selected reception template without a startVoice call and validates its authorization', async () => {
+    const { sdk, confirmed, error, dispatch } = observe();
+    const marked = { ...receiptResult, templateBindingSource: 'reception' };
+    dispatch(marked);
+    expect(error).toHaveBeenCalledOnce();
+    const input = { idVis: visitId, outpatientEmr: receipt };
+    await sdk.receivePatient(patientId, input);
+    expect(sdk._http.post).toHaveBeenCalledExactlyOnceWith('/consultation/receive', { idPi: patientId, ...input });
+    const unauthorizedField = { ...receiptResult, fieldValues: { 其他字段: '越界' } };
+    for (const invalid of [
+      { ...marked, requestId: 'OTHER' },
+      { ...marked, visitId: 'OTHER' },
+      { ...marked, templateMetadata: { ...marked.templateMetadata, templateName: 'OTHER' } },
+      { ...unauthorizedField, templateBindingSource: 'reception' },
+      { ...marked, templateBindingSource: 'other' },
+      { ...receiptResult },
+    ]) dispatch(invalid);
+    expect(confirmed).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(7);
+    dispatch(marked);
+    expect(confirmed).toHaveBeenCalledExactlyOnceWith(marked);
+  });
+
+  it.each(['reception', 'voice'] as const)('honors only the %s source of a completed result after startVoice receives a different template', async (source) => {
+    const { sdk, confirmed, error, dispatch } = observe();
+    await sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: receipt });
+    await sdk.startVoice({ idPi: patientId, idVis: visitId, outpatientEmr: voice });
+    dispatch({ ...voiceResult, templateBindingSource: 'reception' });
+    dispatch({ ...receiptResult });
+    expect(confirmed).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(2);
+    const expected = source === 'voice' ? { ...voiceResult } : { ...receiptResult, templateBindingSource: 'reception' };
+    dispatch(expected);
+    expect(confirmed).toHaveBeenCalledExactlyOnceWith(expected);
+  });
+
+  it.each(['plain-reception', 'new-template', 'stop', 'cancel', 'other-visit'] as const)('invalidates an old reception binding on %s', async (change) => {
+    const { sdk, confirmed, dispatch } = observe();
+    await sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: receipt });
+    if (change === 'plain-reception') await sdk.receivePatient(patientId, { idVis: visitId });
+    if (change === 'new-template') await sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: voice });
+    if (change === 'stop') await sdk.stop();
+    if (change === 'cancel') sdk._dispatchEnvelope({ event: {
+      id: 'SYN-CANCEL', consultationId: visitId, type: 'cancelled', payload: { resultType: 'cancelled' },
+    } });
+    if (change === 'other-visit') await sdk.startVoice({ idPi: patientId, idVis: 'SYN-OTHER-VISIT', outpatientEmr: voice });
+    dispatch({ ...receiptResult, templateBindingSource: 'reception' });
+    expect(confirmed).not.toHaveBeenCalled();
+    if (change === 'new-template') {
+      dispatch({ ...voiceResult, templateBindingSource: 'reception' });
+      expect(confirmed).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('keeps the latest reception authorization when a previous receive fails late', async () => {
+    const { sdk, confirmed, dispatch } = observe();
+    let rejectFirst!: (error: Error) => void;
+    vi.mocked(sdk._http.post).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
+    const earlier = sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: receipt });
+    await sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: voice });
+    rejectFirst(new Error('Synthetic late failure'));
+    await expect(earlier).rejects.toThrow('Synthetic late failure');
+    dispatch({ ...receiptResult, templateBindingSource: 'reception' });
+    expect(confirmed).not.toHaveBeenCalled();
+    const latest = { ...voiceResult, templateBindingSource: 'reception' };
+    dispatch(latest);
+    expect(confirmed).toHaveBeenCalledExactlyOnceWith(latest);
+  });
+
+  it('rejects invalid and failed reception requests before accepting marked results', async () => {
+    const { sdk, confirmed, dispatch } = observe();
+    await expect(sdk.receivePatient(patientId, { outpatientEmr: receipt })).rejects.toThrow('idVis');
+    await expect(sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: { ...receipt, targetFieldIds: [] } })).rejects.toThrow('targetFieldIds');
+    expect(sdk._http.post).not.toHaveBeenCalled();
+    vi.mocked(sdk._http.post).mockRejectedValueOnce(new Error('Synthetic receive failure'));
+    await expect(sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: receipt })).rejects.toThrow('Synthetic receive failure');
+    dispatch({ ...receiptResult, templateBindingSource: 'reception' });
+    expect(confirmed).not.toHaveBeenCalled();
   });
 });

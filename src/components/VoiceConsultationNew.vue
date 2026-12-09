@@ -221,6 +221,8 @@ const props = withDefaults(defineProps<{
   consultationRoundId?: string | null;
   /** M1 仍在分区流式生成时为 true；页面展示已就绪区块但禁止回写。 */
   processing?: boolean;
+  /** 收起当前慢病轮次时保留编辑器与 HIS 回执监听。 */
+  suspended?: boolean;
   secondaryFooterActionText?: string;
   secondaryFooterActionDisabled?: boolean;
   voiceOutpatientEmrContext?: VoiceOutpatientEmrStartContext | null;
@@ -230,19 +232,26 @@ const props = withDefaults(defineProps<{
   intentSource: null,
   consultationRoundId: null,
   processing: false,
+  suspended: false,
   secondaryFooterActionText: '',
   secondaryFooterActionDisabled: false,
   voiceOutpatientEmrContext: null,
 });
 
 const emit = defineEmits<{
-  close: [];
+  close: [chronicRefillRoundId?: string];
   cancel: [];
   'retry-generation': [];
   'secondary-footer-action': [];
 }>();
 
 const showToast = inject<(msg: string, type?: string) => void>('showToast');
+const resultRoot = ref<HTMLElement | null>(null);
+watch(() => props.suspended, suspended => {
+  // 部分 HIS 章节在失焦时才提交输入。先结束本页编辑，再隐藏其 DOM。
+  const focused = document.activeElement;
+  if (suspended && focused instanceof HTMLElement && resultRoot.value?.contains(focused)) focused.blur();
+});
 const recommendationPolicy = computed(() => props.intentResult?.recommendationPolicy);
 const resultRegenerating = ref(false);
 const showSupplementDialog = ref(false);
@@ -702,6 +711,7 @@ const voiceTemplateRecordContext = computed(() => {
     return supplementTemplateSnapshot.value.isCurrent() ? supplementTemplateSnapshot.value.recordContext : null;
   }
   if (!voiceTemplateContext.value || isResultGenerating.value) return null;
+  if (isResultGenerationFailed.value) return null;
   const record = getCurrentRegenerationRecord();
   const selection = {
     diagnoses: selectedDiagnoses.value.map((item) => ({
@@ -732,11 +742,16 @@ const voiceTemplateRecordContext = computed(() => {
   }
   const recordedFields = (Object.keys(record) as Array<keyof typeof record>).filter(field => record[field]?.trim());
   if (!recordedFields.length && !selectedDiagnoses.value.length && !selectedTreatments.value.length) return null;
+  // Refill evidence has not been assigned to HIS controls yet. The template model performs that assignment.
+  if (resultChannel.value === 'chronic-refill') {
+    return buildVoiceOutpatientEmrRecordContext({ outpatientRecord: { schemaVersion: 'outpatient-record.v1', ...record } }, selection);
+  }
   const snapshot = buildRecordConfirmedPayload({
     consultationId: voiceTemplateContext.value.visitId,
     requestId: voiceTemplateContext.value.template.requestId,
     ...record,
     outpatientRecord: record,
+    useTemplateSourceRecord: true,
     patientGender: patientGender.value,
     patientAgeText: patientAge.value,
     diagList: [], orderList: [],
@@ -755,6 +770,8 @@ const voiceTemplateDraft = useVoiceOutpatientEmrRecord({
   context: voiceTemplateContext,
   patient: computed(() => props.initialPatientData),
   recordContext: voiceTemplateRecordContext,
+  chronicRefillRound: computed(() => resultChannel.value === 'chronic-refill' ? getProgressiveIntentSessionKey() : undefined),
+  prepareChronicDocument: computed(() => isResultGenerating.value || isResultGenerationFailed.value),
   initialDraft: computed(() => props.intentResult?.voiceTemplateDraft),
   document: computed(() => props.intentResult?.voiceTemplateDocument),
   streaming: computed(() => props.intentSource === 'llm' && props.intentResult?.generation?.status === 'streaming'),
@@ -768,6 +785,9 @@ const voiceTemplateDraft = useVoiceOutpatientEmrRecord({
   enabled: computed(() => resultRegenerating.value || !isResultGenerating.value),
 });
 
+const chronicTemplateFieldsPending = voiceTemplateDraft.chronicFieldsPending;
+const resultActionsLocked = computed(() => isResultUnavailable.value || chronicTemplateFieldsPending.value);
+
 const canRefreshDiagnosis = computed(() => Boolean(
   chiefComplaint.value.trim() || historyOfPresentIllness.value.trim(),
 ));
@@ -778,6 +798,7 @@ const recordSectionRefs = {
 };
 const templateRecordSections = computed(() => voiceTemplateDraft.chapterRows.value.map(chapter => {
   const suggestions = factSuggestions.value.filter(item => {
+    if (chronicTemplateFieldsPending.value) return false;
     if (item.status !== 'pending' || !chapter.fieldIds.length) return false;
     if (item.chapterId) return item.chapterId === chapter.key;
     return chapter.recordFields.includes(item.field)
@@ -1082,7 +1103,7 @@ watch(templateScopeRows, () => {
 const writingTemplateRecordOnly = computed(() => Boolean(voiceTemplateContext.value
   && !writebackScope.value.includeDiagnosis && !writebackScope.value.orderTypes.length));
 const canSubmit = computed(() => (
-  !isResultUnavailable.value
+  !resultActionsLocked.value
   && (!diagnosisLoading.value || writingTemplateRecordOnly.value)
   && (!treatmentLoading.value || (writingTemplateRecordOnly.value && !treatmentGenerationIsInitial.value))
   && !isWritebackBusy.value
@@ -1337,7 +1358,11 @@ const {
   clearVoiceFeedbackDraft,
   clearWritebackFeedback: clearLastFeedback,
   closeResult: () => {
-    emit('close');
+    if (resultChannel.value === 'chronic-refill' && props.consultationRoundId) {
+      emit('close', props.consultationRoundId);
+    } else {
+      emit('close');
+    }
   },
   notify: showToast,
 });
@@ -2567,7 +2592,7 @@ function applyProgressiveIntentRecord(
   sections: readonly ClinicalResultGenerationSection[],
 ): void {
   const next = new Set(sections);
-  const snapshot = buildClinicalResultIntentRecordSnapshot(result, resultChannel.value === 'chronic-refill');
+  const snapshot = buildClinicalResultIntentRecordSnapshot(result, resultChannel.value === 'chronic-refill', Boolean(voiceTemplateContext.value));
   const applyTrackedField = (
     field: 'chiefComplaint' | 'historyOfPresentIllness' | 'pastMedicalHistory' | 'personalHistory' | 'familyHistory' | 'physicalExam' | 'precautions',
     value: string,
@@ -3124,8 +3149,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  if (resultChannel.value === 'voice') {
-    persistEditorSnapshotImmediate();
+  if (resultChannel.value === 'voice') persistEditorSnapshotImmediate();
+  if (resultChannel.value === 'voice' || resultChannel.value === 'chronic-refill') {
     editorDisposed = true;
     intentResultApplicationSequence += 1;
     invalidateTreatmentRequests();
@@ -3533,6 +3558,7 @@ async function handleBatchWriteBack(): Promise<void> {
       ...standardRecord,
       ...(hasFemaleHistoryFields.value && menstrual.trim() ? { menstrualHistory: menstrual } : {}),
       ...(hasFemaleHistoryFields.value && marital?.trim() ? { maritalReproductiveHistory: marital } : {}),
+      ...(templateContextAtStart && reviewedRecord),
     };
     let result = buildRecordConfirmedPayload({
       consultationId: resolveConsultationId(),
@@ -3542,6 +3568,7 @@ async function handleBatchWriteBack(): Promise<void> {
       pastMedicalHistory: record.pastMedicalHistory,
       familyHistory: record.familyHistory,
       outpatientRecord: record,
+      useTemplateSourceRecord: Boolean(templateContextAtStart),
       patientGender: patientGender.value,
       patientAgeText: patientAge.value,
       patientAgeYears: props.initialPatientData?.ageYears
@@ -3584,7 +3611,8 @@ async function handleBatchWriteBack(): Promise<void> {
         showToast?.('没有可发送的字段、诊断或医嘱，请核对本次回写范围。', 'info');
         return;
       }
-      result = templateResult;
+      result = voiceTemplateContext.value.templateBindingSource === 'reception' && resultChannel.value === 'chronic-refill'
+        ? { ...templateResult, templateBindingSource: 'reception' } : templateResult;
     }
     markWritebackPending(requestId, '已选内容已发送至 HIS，等待处理结果回执。');
     await invoke('complete_consultation', { result });
@@ -3627,7 +3655,7 @@ watch(
     invalidateTreatmentRequests();
     autoTreatmentFetchAttemptKey.value = '';
     resetPrecautionsScope();
-    resetForIntent({});
+    resetForIntent({}, false, Boolean(voiceTemplateContext.value));
     resetDifferentialDiagnosisDirection();
     resetFactConfirmation();
     resetChronicRefillReview();
@@ -3709,7 +3737,7 @@ watch(
         resetGenerationSequence();
         autoTreatmentFetchAttemptKey.value = '';
         resetPrecautionsScope();
-        resetForIntent(result, resultChannel.value === 'chronic-refill');
+        resetForIntent(result, resultChannel.value === 'chronic-refill', Boolean(voiceTemplateContext.value));
         femaleHistoryFields.captureBaseline();
         resetDifferentialDiagnosisDirection();
         resetFactConfirmation();
@@ -3883,7 +3911,7 @@ useChronicRefillTimingPresentation(() => ({
 </script>
 
 <template>
-  <div class="voice-consultation-new">
+  <div v-show="!suspended" ref="resultRoot" class="voice-consultation-new">
     <PatientHeader v-if="shouldShowPatientHeader" :patient="props.initialPatientData" />
 
     <div class="voice-content">
@@ -3897,11 +3925,13 @@ useChronicRefillTimingPresentation(() => ({
 
     <div v-else :class="['medical-record-page', {
       'is-result-generating': isResultGenerating,
-      'is-result-unavailable': isResultUnavailable,
+      'is-result-unavailable': resultActionsLocked,
       'is-core-record-editable': coreRecordEditable,
       'has-voice-template': Boolean(voiceTemplateContext),
     }]">
       <ClinicalGenerationProgress
+        :channel="resultChannel"
+        :chronic-refill-template-record="intentResult?.chronicRefillTemplateRecord"
         :generation="displayedGeneration"
         :treatment-loading="treatmentLoading"
         :treatment-states="treatmentGenerationState"
@@ -3932,7 +3962,7 @@ useChronicRefillTimingPresentation(() => ({
               type="button"
               aria-label="补充说明并重新生成病历"
               title="补充文字或语音说明，并重新生成病历、诊断和适用的治疗方案"
-              :disabled="isResultUnavailable || diagnosisLoading || treatmentLoading || isWritebackBusy"
+              :disabled="resultActionsLocked || diagnosisLoading || treatmentLoading || isWritebackBusy"
               @click="openGeneralSupplementDialog"
             >
               <Icon
@@ -3951,15 +3981,16 @@ useChronicRefillTimingPresentation(() => ({
           </div>
 
           <div v-if="voiceTemplateContext" class="template-status">
-            <p v-if="initialTemplateError || voiceTemplateDraft.analysisStatus.value === 'error'" role="alert">
-              {{ initialTemplateError || voiceTemplateDraft.analysisErrorMessage.value || '门诊模板字段准备失败。' }}
+            <p v-if="voiceTemplateDraft.documentError.value || initialTemplateError || voiceTemplateDraft.analysisStatus.value === 'error'" role="alert">
+              {{ voiceTemplateDraft.documentError.value || initialTemplateError || voiceTemplateDraft.analysisErrorMessage.value || '门诊模板字段准备失败。' }}
             </p>
+            <p v-else-if="chronicTemplateFieldsPending && !recordSections.length && !isResultGenerationFailed" role="status">正在准备门诊模板…</p>
             <p v-if="voiceTemplateDraft.analysisStatus.value === 'ready'" role="status">{{ voiceTemplateDraft.resultSummary.value }}</p>
             <p v-if="voiceTemplateDraft.dictionaryValidationMessage.value" role="alert">
               {{ voiceTemplateDraft.dictionaryValidationMessage.value }}
             </p>
             <button
-              v-if="(initialTemplateError || (voiceTemplateDraft.canRetry.value && voiceTemplateDraft.analysisStatus.value === 'error')) && !isWritebackBusy && !isResultGenerationFailed"
+              v-if="(voiceTemplateDraft.documentError.value || initialTemplateError || (voiceTemplateDraft.canRetry.value && voiceTemplateDraft.analysisStatus.value === 'error')) && !isWritebackBusy && !isResultGenerationFailed"
               type="button" class="refresh-recommendation-btn" @click="voiceTemplateDraft.retry"
             >重试模板回写字段</button>
           </div>
@@ -3970,10 +4001,10 @@ useChronicRefillTimingPresentation(() => ({
                 v-if="section.hasHiddenFields"
                 :title="section.label" :fields="section.displayFields"
                 :target-field-ids="'fieldIds' in section ? section.fieldIds : []"
-                :values="voiceTemplateDraft.fieldValues.value" :sources="voiceTemplateDraft.fieldValueSources.value"
+                :values="chronicTemplateFieldsPending ? {} : voiceTemplateDraft.fieldValues.value" :sources="voiceTemplateDraft.fieldValueSources.value"
                 :conflicts="voiceTemplateDraft.conflictFieldIds.value"
                 :fact-highlights="section.facts" :fact-suggestions="section.suggestions"
-                :editable="!section.readonly && !isResultUnavailable && !isWritebackBusy"
+                :editable="!section.readonly && !resultActionsLocked && !isWritebackBusy"
                 @update-field="voiceTemplateDraft.updateChapterField"
                 @dismiss-fact-suggestion="dismissFactSuggestion"
               />
@@ -3983,7 +4014,7 @@ useChronicRefillTimingPresentation(() => ({
                 :title="section.label" presentation="document" :rows="3"
                 :grow="section.recordKey === 'historyOfPresentIllness'"
                 :placeholder="`请输入${section.label}...`"
-                :readonly="section.readonly || Boolean(voiceTemplateContext && (isResultUnavailable || isWritebackBusy))"
+                :readonly="section.readonly || Boolean((voiceTemplateContext || resultChannel === 'chronic-refill') && (resultActionsLocked || isWritebackBusy))"
                 :commit-on-blur="Boolean(voiceTemplateContext)"
                 :empty-text="voiceTemplateContext ? '未记录' : undefined"
                 :fact-highlights="section.facts"
@@ -3996,9 +4027,10 @@ useChronicRefillTimingPresentation(() => ({
           </div>
         </section>
 
-        <section
+        <fieldset
           ref="clinicalResultRightColumnRef"
           class="vcn-right-panel"
+          :disabled="chronicTemplateFieldsPending"
           tabindex="0"
           aria-label="诊断与治疗建议，可独立滚动"
           @scroll.passive="syncActiveClinicalResultSection"
@@ -4023,7 +4055,7 @@ useChronicRefillTimingPresentation(() => ({
                   class="refresh-recommendation-btn"
                   type="button"
                   title="基于当前病历重新生成诊断建议"
-                  :disabled="isResultUnavailable || diagnosisLoading || !canRefreshDiagnosis"
+                  :disabled="resultActionsLocked || diagnosisLoading || !canRefreshDiagnosis"
                   @click="handleDiagnosisRefresh"
                 >
                   <Icon
@@ -4061,7 +4093,7 @@ useChronicRefillTimingPresentation(() => ({
                 :reason-open="activeReasonTooltipKey === getReasonTooltipKey('diagnosis', diag.code, diag.name)"
                 :related-open="isRelatedDropdownOpen(diag)"
                 :related-diagnoses="getRelatedDropdownCandidates(diag)"
-                :issue="getIssueForDiagnosis(diag.code)"
+                :issue="suspended ? undefined : getIssueForDiagnosis(diag.code)"
                 :show-differential="resultChannel !== 'chronic-refill'"
                 :actions-overlay-open="resultChannel === 'chronic-refill' && isPrimaryDiagnosis(diag) && chronicRefillReviewExpanded"
                 :differential-status="getDiagnosisChecklistStatus(diag)"
@@ -4091,7 +4123,7 @@ useChronicRefillTimingPresentation(() => ({
                     :expanded="chronicRefillReviewExpanded"
                     :reviewed-count="chronicRefillReviewedCount"
                     :treatment-review-triggered="chronicRefillTreatmentReviewTriggered"
-                    :disabled="isResultUnavailable"
+                    :disabled="resultActionsLocked"
                     @toggle="setChronicRefillReviewExpanded"
                     @select="selectChronicRefillReview"
                   />
@@ -4116,7 +4148,7 @@ useChronicRefillTimingPresentation(() => ({
             <DiagnosisDifferentialList
               :diagnoses="differentialDiagnoses"
               :included-keys="includedDifferentialDiagnosisKeys"
-              :disabled="isResultUnavailable || isWritebackBusy"
+              :disabled="resultActionsLocked || isWritebackBusy"
               @include="includeDifferentialDirection"
               @remove="removeDifferentialDirection"
               @supplement="supplementDifferentialDirection"
@@ -4134,7 +4166,7 @@ useChronicRefillTimingPresentation(() => ({
                   class="refresh-recommendation-btn"
                   type="button"
                   title="基于当前主诊断重新生成治疗方案"
-                  :disabled="isResultUnavailable || !selectedDiagnosis || treatmentLoading"
+                  :disabled="resultActionsLocked || !selectedDiagnosis || treatmentLoading"
                   @click="handleTreatmentRefresh"
                 >
                   <Icon
@@ -4171,7 +4203,7 @@ useChronicRefillTimingPresentation(() => ({
                   :selected-count="section.items.filter((item) => item.selected).length"
                   :total-count="section.items.length"
                   :requires-manual-match-before-select="requiresManualMatchBeforeSelect"
-                  :get-issue="getTreatmentIssue"
+                  :get-issue="suspended ? undefined : getTreatmentIssue"
                   :get-reason-key="getTreatmentReasonKey"
                   :active-reason-key="activeReasonTooltipKey || ''"
                   :get-treatment-spec="getTreatmentSpec"
@@ -4263,7 +4295,7 @@ useChronicRefillTimingPresentation(() => ({
 
             <div v-else-if="!treatmentLoading && !showCurrentInformationMedication" class="empty-text">{{ displayedTreatmentEmptyText }}</div>
           </div>
-        </section>
+        </fieldset>
       </div>
 
     </div>
@@ -4275,14 +4307,14 @@ useChronicRefillTimingPresentation(() => ({
         v-if="secondaryFooterActionText"
         class="footer-secondary-btn"
         type="button"
-        :disabled="secondaryFooterActionDisabled || isWritebackBusy || isResultUnavailable || diagnosisLoading"
+        :disabled="secondaryFooterActionDisabled || isWritebackBusy || resultActionsLocked || diagnosisLoading"
         @click="emit('secondary-footer-action')"
       >
         {{ secondaryFooterActionText }}
       </button>
       <ClinicalResultWritebackScopeSelector
         :open="writebackScopeOpen"
-        :disabled="isWritebackBusy || isResultUnavailable || (diagnosisLoading && !voiceTemplateContext)"
+        :disabled="isWritebackBusy || resultActionsLocked || (diagnosisLoading && !voiceTemplateContext)"
         :record-expanded="writebackRecordExpanded"
         :record-fields="writebackRecordFields"
         :record-group-checked="writebackRecordGroupChecked"
@@ -4316,7 +4348,7 @@ useChronicRefillTimingPresentation(() => ({
           v-if="voiceTemplateContext"
           :chapters="voiceTemplateDraft.reviewFieldSections.value"
           :values="voiceTemplateDraft.fieldValues.value" :sources="voiceTemplateDraft.fieldValueSources.value"
-          :conflicts="voiceTemplateDraft.conflictFieldIds.value" :editable="!isResultUnavailable && !isWritebackBusy"
+          :conflicts="voiceTemplateDraft.conflictFieldIds.value" :editable="!resultActionsLocked && !isWritebackBusy"
           @update-field="voiceTemplateDraft.updateChapterField"
         />
       </ClinicalResultWritebackScopeSelector>
@@ -4334,6 +4366,7 @@ useChronicRefillTimingPresentation(() => ({
 
     <ClinicalResultSupplementDialog
       :open="showSupplementDialog"
+      :suspended="suspended"
       :disabled="resultRegenerating || diagnosisLoading || treatmentLoading || isWritebackBusy"
       :guidance="supplementGuidance"
       @close="closeSupplementDialog"

@@ -16,6 +16,7 @@ import type { VoiceTimingSession } from './voiceTimingTracker';
  */
 
 import { ref } from 'vue';
+import { buildTemplateSourceRecord } from '@features/clinical-result/outpatientRecord';
 import { chat, chatStream, type ChatMessage } from '@/services/llm';
 import { isTestModeEnabled } from '@/services/aliyunSpeech';
 import { medicalDataService } from '@/services/medicalData';
@@ -772,7 +773,7 @@ export function useVoiceIntentRecognition() {
     );
     const autoFetchTreatments = plan.mode !== 'explicit_only' && plan.mode !== 'urgent_referral';
 
-    const outpatientRecord = buildOutpatientRecord({
+    const recordSource = {
       chiefComplaint: normalizedExtraction.recordDraft.chiefComplaint,
       historyOfPresentIllness: normalizedExtraction.recordDraft.historyOfPresentIllness,
       pastMedicalHistory,
@@ -782,10 +783,13 @@ export function useVoiceIntentRecognition() {
       maritalReproductiveHistory,
       familyHistory,
       physicalExam: normalizedExtraction.recordDraft.physicalExam,
-      vitals: vitalSourceText,
-      diagnosisNames: matchedDiagnoses.map((item) => item.name),
-      patientGender,
-    });
+    };
+    const outpatientRecord = document
+      ? buildTemplateSourceRecord({ ...recordSource, precautions: normalizedExtraction.recordDraft.healthEducation })
+      : buildOutpatientRecord({
+        ...recordSource, vitals: vitalSourceText,
+        diagnosisNames: matchedDiagnoses.map((item) => item.name), patientGender,
+      });
     const factRecord = {
       chiefComplaint: outpatientRecord.chiefComplaint,
       historyOfPresentIllness: outpatientRecord.historyOfPresentIllness,

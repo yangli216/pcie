@@ -59,6 +59,60 @@ describe('generateChronicRefillRecord', () => {
     expect(chatStream).toHaveBeenCalledTimes(1);
   });
 
+  it('streams refill decisions without a template record and exposes source evidence only on completion', async () => {
+    const patient = buildPatientContext({ payload: {
+      patientId: 'SYN-TEMPLATE', visitId: 'SYN-VISIT', pastMedicalHistory: '曾行右膝置换术。',
+      personalHistory: '曾在纺织厂工作。', familyHistory: '父亲患高血压。', allergyHistory: '磺胺过敏',
+    } })!;
+    patient.currentVitalSigns = { systolicBloodPressure: 139, diastolicBloodPressure: 86 };
+    const candidate = assessChronicRefillCandidate({ patientId: 'SYN-TEMPLATE', visits: [
+      { visitTime: Date.now() - 86400000, diagnoses: ['原发性高血压', '2型糖尿病'], medications: ['苯磺酸氨氯地平片'] },
+    ] })!;
+    const scoped = scopeChronicRefillCandidate(candidate, ['高血压'])!;
+    vi.mocked(chatStream).mockImplementation(async (_messages, emit) => {
+      emit('{"event":"record_core","data":{"pastMedicalHistory":"不应作为本次病史"}}\n');
+      emit('{"event":"review_plan","data":{"items":[]}}\n');
+      emit('{"event":"recommended_medicines","data":[]}\n');
+      emit('{"event":"record_extra","data":{}}\n{"event":"done","data":{}}\n');
+    });
+    const partials: ClinicalResultInput[] = [];
+    const result = await generateChronicRefillRecord(patient, scoped, {
+      chronicRefillTemplateRecord: true, onPartial: partial => partials.push(partial),
+    });
+    expect(partials.length).toBeGreaterThan(2);
+    for (const partial of partials) {
+      expect(partial).toMatchObject({ chronicRefillTemplateRecord: true, chiefComplaint: '', historyOfPresentIllness: '', pastMedicalHistory: '' });
+      expect(partial).not.toHaveProperty('outpatientRecord');
+      expect(partial).not.toHaveProperty('factSuggestions');
+      expect(partial.generation?.readySections).not.toContain('record_core');
+      expect(partial.generation?.readySections).not.toContain('history_context');
+      expect(partial.generation?.readySections).not.toContain('record_extra');
+    }
+    expect(partials.some(partial => partial.generation?.readySections.includes('recommended_medicines'))).toBe(true);
+    expect(result.chronicRefillTemplateRecord).toBe(true);
+    expect(result.generation?.readySections).toEqual(expect.arrayContaining(['record_core', 'history_context', 'record_extra']));
+    expect(result.outpatientRecord).toMatchObject({
+      personalHistory: '曾在纺织厂工作。', familyHistory: '父亲患高血压。', physicalExam: '收缩压：139mmHg；舒张压：86mmHg',
+    });
+    for (const fact of ['曾行右膝置换术。', '原发性高血压', '2型糖尿病', '磺胺过敏']) expect(result.pastMedicalHistory).toContain(fact);
+    expect(result.pastMedicalHistory).not.toMatch(/否认|不应作为本次病史/);
+    expect(result.diagnoses.map(diagnosis => diagnosis.name)).toEqual(['原发性高血压']);
+    expect(result.factSuggestions?.length).toBeGreaterThan(0);
+    expect(chatStream).toHaveBeenCalledOnce();
+  });
+
+  it('leaves unrecorded template histories and examination empty', async () => {
+    const patient = buildPatientContext({ payload: { patientId: 'SYN', visitId: 'SYN-VISIT' } })!;
+    const candidate = assessChronicRefillCandidate({ patientId: 'SYN', visits: [
+      { visitTime: Date.now() - 86400000, diagnoses: ['原发性高血压'], medications: [] },
+    ] })!;
+    const result = await generateChronicRefillRecord(patient, candidate, { chronicRefillTemplateRecord: true });
+    expect(result.outpatientRecord).toMatchObject({
+      pastMedicalHistory: '既往确诊原发性高血压。', personalHistory: '', familyHistory: '', physicalExam: '',
+    });
+    expect(result.allergyHistory).toBe('');
+  });
+
   it('uses HIS positive history and does not carry it into a different patient', async () => {
     const candidate = assessChronicRefillCandidate({ patientId: 'patient-1', visits: [
       { visitTime: Date.now() - 86400000, diagnoses: ['原发性高血压'], medications: [] },

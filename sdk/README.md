@@ -1,6 +1,8 @@
 # 全医慧助（PCIE）HIS JS SDK 使用文档
 
-门诊动态模板接入先看 [病历模板上传与最终回写接口](../docs/his-outpatient-emr-template-integration.md)：`startVoice` 的唯一患者参数中必须包含 `outpatientEmr` 模板六字段；通过 WebSocket 接收最终字段表，由 HIS 回填、保存后再调用 `sendFeedback`。该说明附完整上传、回写及回执 JSON；下文普通接诊快速示例不代表已上传模板。
+门诊动态模板随本次就诊传入。HIS 先接诊再启动语音时，在 `startVoice({ idPi, idVis, outpatientEmr })` 中传一次模板，随后点击“复诊配药”直接复用。仅通过接诊打开慢病窗口的 HIS 可在 `receivePatient(idPi, { idVis, outpatientEmr })` 中提供同样的六字段模板。HIS 通过 WebSocket 接收最终字段表，回填、保存后调用 `sendFeedback`。[病历模板上传与最终回写接口](../docs/his-outpatient-emr-template-integration.md)
+
+白云医生站使用本地 Bridge 提供的新版 SDK 时，接诊可以只传患者和就诊 ID。点“复诊配药”后，SDK 调用当前医生站的模板导出方法，把 HIS 提供的完整 `outpatientEmr` 交给 PCIE。医生站连续发起停止和接诊时，SDK 依次发送这两次请求，并按接诊识别停止通知，使本次配药可以继续使用当前文书。当前文书尚未就绪时，桌面提示医生打开病历后再次点击配药。更新桌面安装包后需重新加载医生工作站页面，使新的 SDK 生效。
 
 > PCIE — Primary Care Intelligent Expert。现有 SDK 继续使用 `MedHermes` / `MedHermesLoader` 全局对象和 `med-hermes-*` 文件名，以兼容已部署 HIS 页面。
 

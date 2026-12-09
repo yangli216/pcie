@@ -54,6 +54,7 @@ describe('useOutpatientScenarioRouter', () => {
     const router = useOutpatientScenarioRouter({
       currentPatient,
       session,
+      bindChronicRefillTemplate: async () => 'fixed',
       hasCachedVoiceResult: () => false,
       applyFollowUpContext,
       generateChronicRefillRecord: vi.fn(),
@@ -82,7 +83,7 @@ describe('useOutpatientScenarioRouter', () => {
     expect(showToast).not.toHaveBeenCalled();
   });
 
-  it('opens the result workspace before waiting for the refill result and fills it in place', async () => {
+  it.each(['fixed', 'his-template'] as const)('opens the result workspace and freezes the chosen template source (%s)', async binding => {
     const currentPatient = ref(buildPatientContext({
       payload: {
         patientId: 'patient-1',
@@ -122,7 +123,7 @@ describe('useOutpatientScenarioRouter', () => {
       generationOptions?.onProgress?.('finalizing-result');
       return value;
     });
-    const beginGeneratedClinicalResult = vi.fn(async () => 'generation-1');
+    const beginGeneratedClinicalResult = vi.fn(async (_input: { chronicRefillTemplateRecord?: true }) => 'generation-1');
     const updateGeneratedClinicalResultProgress = vi.fn(() => true);
     const completeGeneratedClinicalResult = vi.fn(() => true);
     const updateGeneratedClinicalResultPartial = vi.fn(() => true);
@@ -130,6 +131,7 @@ describe('useOutpatientScenarioRouter', () => {
     const router = useOutpatientScenarioRouter({
       currentPatient,
       session,
+      bindChronicRefillTemplate: async () => binding,
       hasCachedVoiceResult: () => false,
       fetchFollowUpContext: async () => null,
       applyFollowUpContext: vi.fn(),
@@ -149,6 +151,8 @@ describe('useOutpatientScenarioRouter', () => {
 
     const confirmation = router.confirmChronicRefill();
     await vi.waitFor(() => expect(beginGeneratedClinicalResult).toHaveBeenCalledOnce());
+    expect(beginGeneratedClinicalResult.mock.calls[0][0].chronicRefillTemplateRecord).toBe(binding === 'his-template' || undefined);
+    expect(generateChronicRefillRecord.mock.calls[0][2].chronicRefillTemplateRecord).toBe(binding === 'his-template' || undefined);
     expect(completeGeneratedClinicalResult).not.toHaveBeenCalled();
     resolveGeneration(generatedResult);
     await confirmation;
@@ -218,6 +222,7 @@ describe('useOutpatientScenarioRouter', () => {
     const router = useOutpatientScenarioRouter({
       currentPatient,
       session,
+      bindChronicRefillTemplate: async () => 'fixed',
       hasCachedVoiceResult: () => false,
       applyFollowUpContext: vi.fn(),
       generateChronicRefillRecord,
@@ -278,6 +283,7 @@ describe('useOutpatientScenarioRouter', () => {
     const router = useOutpatientScenarioRouter({
       currentPatient,
       session,
+      bindChronicRefillTemplate: async () => 'fixed',
       hasCachedVoiceResult: () => false,
       applyFollowUpContext: vi.fn(),
       generateChronicRefillRecord,
@@ -319,6 +325,7 @@ describe('useOutpatientScenarioRouter', () => {
     const router = useOutpatientScenarioRouter({
       currentPatient,
       session,
+      bindChronicRefillTemplate: async () => 'fixed',
       hasCachedVoiceResult: () => false,
       fetchFollowUpContext: async () => followUpContext,
       applyFollowUpContext,
@@ -365,6 +372,7 @@ describe('useOutpatientScenarioRouter', () => {
     const router = useOutpatientScenarioRouter({
       currentPatient,
       session,
+      bindChronicRefillTemplate: async () => 'fixed',
       hasCachedVoiceResult: () => false,
       fetchFollowUpContext,
       applyFollowUpContext: vi.fn(),
@@ -410,6 +418,7 @@ describe('useOutpatientScenarioRouter', () => {
     const router = useOutpatientScenarioRouter({
       currentPatient,
       session,
+      bindChronicRefillTemplate: async () => 'fixed',
       hasCachedVoiceResult: () => false,
       applyFollowUpContext: vi.fn(),
       generateChronicRefillRecord: vi.fn(),
@@ -450,7 +459,7 @@ describe('chronic examination late result isolation', () => {
       emitPartial = options?.onPartial;
       return new Promise<any>((resolve) => { finish = resolve; });
     });
-    const router = useOutpatientScenarioRouter({ currentPatient, session, hasCachedVoiceResult: () => false,
+    const router = useOutpatientScenarioRouter({ currentPatient, session, bindChronicRefillTemplate: async () => 'fixed', hasCachedVoiceResult: () => false,
       applyFollowUpContext: vi.fn(), generateChronicRefillRecord: generate,
       beginGeneratedClinicalResult: vi.fn(async () => 'session'), updateGeneratedClinicalResultProgress: vi.fn(() => true),
       updateGeneratedClinicalResultPartial: partial, completeGeneratedClinicalResult: complete,

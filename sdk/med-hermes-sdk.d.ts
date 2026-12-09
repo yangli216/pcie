@@ -78,6 +78,11 @@ export interface VoiceOutpatientEmrPatientInfo extends PatientInfo {
   outpatientEmr: VoiceOutpatientEmrTemplateInput;
 }
 
+/** 接诊胶囊可接收同一份六字段模板；携带模板时须显式指定 idVis。 */
+export type ReceptionPatientInfo = Partial<PatientInfo> & (
+  { outpatientEmr?: never } | { idVis: string; outpatientEmr: VoiceOutpatientEmrTemplateInput }
+);
+
 /** 风险项 */
 export interface RiskItem {
   /** 1=红色(高危), 2=橙色(中危), 3=黄色(低危) */
@@ -448,6 +453,8 @@ export interface OutpatientEmrWritebackPayload extends ConsultationResultPayload
     | '等待 HIS 完成门诊模板参数回填并回执'
     | '等待 HIS 完成动态模板及已选诊疗内容回写并回执';
   emrType: 'outpatient-emr';
+  /** 从 receivePatient 提供的模板直接生成的复诊配药回写。 */
+  templateBindingSource?: 'reception';
   templateMetadata: OutpatientEmrTemplateMetadata;
   fieldValues: Record<string, string>;
   dictionarySelections: Record<string, OutpatientEmrDictionaryItem>;
@@ -619,6 +626,9 @@ export declare class MedHermes {
   /** 单次分析门急诊病历模板；显式取消、请求失败或 SDK 销毁时 Promise reject */
   analyzeOutpatientEmr(request: OutpatientEmrAnalysisRequest): Promise<OutpatientEmrWritebackPayload>;
 
+  /** 接诊患者，允许为本次就诊的复诊配药指定模板。 */
+  receivePatient(patientId: string, optionalInfo?: ReceptionPatientInfo): Promise<ApiResponse>;
+
   /** 结束当前接诊 */
   stop(): Promise<ApiResponse>;
 
@@ -678,7 +688,7 @@ export interface MedHermesLoaderApi {
     options: Omit<InpatientEmrGenerationRequest, 'admissionId' | 'htmlContent'>
   ): Promise<InpatientEmrWritebackPayload>;
   analyzeOutpatientEmr(request: OutpatientEmrAnalysisRequest): Promise<OutpatientEmrWritebackPayload>;
-  receivePatient(patientId: string, optionalInfo?: Partial<PatientInfo>): Promise<ApiResponse>;
+  receivePatient(patientId: string, optionalInfo?: ReceptionPatientInfo): Promise<ApiResponse>;
   sendRisks(patient: PatientInfo, risks?: RiskItem[]): Promise<ApiResponse>;
   sendFeedback(
     requestId: string,

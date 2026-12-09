@@ -25,6 +25,7 @@ import {
 import {
   resolveIncomingPatientTracking,
   useOutpatientScenarioRouter,
+  type OutpatientScenarioRouterOptions,
   type ReceptionSessionController,
 } from '@features/reception';
 import type { AppPatient } from '../types/appState';
@@ -102,7 +103,7 @@ export interface EventListenersOptions {
     enterWorkMode: (customW?: number, customH?: number) => Promise<void>;
     openReceptionCapsule: (size: { width: number; height: number }) => Promise<void>;
     resizeReceptionCapsule: (size: { width: number; height: number }) => Promise<void>;
-    exitWork: (sessionStatus?: 'completed' | 'cancelled' | 'error') => Promise<void>;
+    exitWork: (sessionStatus?: 'completed' | 'cancelled' | 'error', source?: 'ui' | 'his-stop') => Promise<void>;
   };
   /** 导航函数 */
   navigation: {
@@ -144,6 +145,9 @@ export interface EventListenersOptions {
   queueConsultationAssistTrigger: (kind: ConsultationAssistAction) => void;
   /** 读取并固定 start-voice 中可选的动态门诊模板续接规格 */
   prepareVoiceOutpatientEmr?: (payload: unknown) => boolean | Promise<boolean>;
+  receiveOutpatientEmrTemplate?: (patientId: string, payload: StartConsultationPayload) => () => void;
+  rememberVoiceForChronicRefill?: (payload: unknown) => void;
+  bindChronicRefillTemplate: OutpatientScenarioRouterOptions['bindChronicRefillTemplate'];
   refreshVoiceOutpatientEmr?: () => Promise<boolean>;
   /** 清理当前语音动态门诊模板续接现场 */
   clearVoiceOutpatientEmr?: () => void;
@@ -170,6 +174,7 @@ interface ReportInterpretationEventPayload extends ReportInterpretationRequestPa
  * @returns 事件监听管理 API
  */
 export function useEventListeners(options: EventListenersOptions) {
+  let chronicRefillSelectionVersion = 0;
   const patientMemorySync = usePatientMemorySync();
   const {
     appWindow,
@@ -209,6 +214,10 @@ export function useEventListeners(options: EventListenersOptions) {
     showPatientRisks,
   } = useReceptionController({
     currentPatient,
+    receiveOutpatientEmrTemplate: (patientId, payload) => {
+      cancelPendingStart();
+      return options.receiveOutpatientEmrTemplate?.(patientId, payload);
+    },
     receptionSession,
     showToast,
     workMode,
@@ -220,6 +229,7 @@ export function useEventListeners(options: EventListenersOptions) {
   });
   const outpatientScenarioRouter = useOutpatientScenarioRouter({
     currentPatient,
+    bindChronicRefillTemplate: options.bindChronicRefillTemplate,
     session: receptionSession,
     hasCachedVoiceResult,
     fetchFollowUpContext: fetchOutpatientFollowUpContext,
@@ -244,11 +254,12 @@ export function useEventListeners(options: EventListenersOptions) {
     trackError,
   });
   const { handleSdkHandshake } = useSdkHandshakeController();
-  const { handleStartVoice, handleVoiceDeepLink } = useVoiceConsultationEntryController({
+  const { handleStartVoice, handleVoiceDeepLink, openChronicRefill, cancelPendingStart } = useVoiceConsultationEntryController({
     currentPatient, currentView, isWorking,
     hasActiveVoiceResult: options.hasActiveVoiceResult,
     ensureReceptionContext, mergeCurrentPatient,
-    prepareVoiceOutpatientEmr, refreshVoiceOutpatientEmr, clearVoiceOutpatientEmr,
+    prepareVoiceOutpatientEmr, refreshVoiceOutpatientEmr,
+    rememberVoiceForChronicRefill: options.rememberVoiceForChronicRefill,
     openVoiceConsultation: navigation.openVoiceConsultation,
     openVoiceEntry: outpatientScenarioRouter.openVoiceEntry,
   });
@@ -339,7 +350,6 @@ export function useEventListeners(options: EventListenersOptions) {
    * 注册接诊患者事件监听
    */
   async function handleReceivePatientEvent(event: TauriEvent<StartConsultationPayload>): Promise<void> {
-    console.log('Received patient reception request:', event.payload);
     const payload = event.payload || {};
     await executeReceptionFlow(payload, false);
   }
@@ -395,6 +405,7 @@ export function useEventListeners(options: EventListenersOptions) {
    */
   async function handleStopConsultationEvent(): Promise<void> {
     console.log('Received stop consultation request');
+    cancelPendingStart();
     const patientToClear = currentPatient.value;
     invalidateReceptionFlow();
     resetVoiceSessionState();
@@ -407,7 +418,8 @@ export function useEventListeners(options: EventListenersOptions) {
     // "请先接诊患者" guard。
     currentPatient.value = null;
     // 无条件重申球态几何；即使响应式状态已先变为 ball，也要修复可能被迟到 resize 留下的错误外窗高度。
-    await workMode.exitWork();
+    // The Bridge already closed the old encounter. A second cancellation could reach the next reception.
+    await workMode.exitWork('completed', 'his-stop');
   }
 
   async function handleSimulatedVoiceTranscriptEvent(
@@ -702,6 +714,7 @@ export function useEventListeners(options: EventListenersOptions) {
    * 注销所有事件监听
    */
   function unregisterAllListeners(): void {
+    cancelPendingStart();
     if (unlistenDeepLink) {
       unlistenDeepLink();
       unlistenDeepLink = null;
@@ -727,7 +740,17 @@ export function useEventListeners(options: EventListenersOptions) {
 
   return {
     registerAllListeners,
-    confirmChronicRefill: outpatientScenarioRouter.confirmChronicRefill,
+    cancelPendingChronicRefill: () => { chronicRefillSelectionVersion += 1; },
+    confirmChronicRefill: (selection: Parameters<typeof outpatientScenarioRouter.confirmChronicRefill>[0]) => {
+      const version = chronicRefillSelectionVersion;
+      const opportunity = receptionSession.getOpportunity('chronic-refill');
+      if (!opportunity) return Promise.resolve();
+      return openChronicRefill(async () => {
+        if (version === chronicRefillSelectionVersion && receptionSession.getOpportunity('chronic-refill') === opportunity) {
+          await outpatientScenarioRouter.confirmChronicRefill(selection);
+        }
+      });
+    },
     confirmFollowUp: outpatientScenarioRouter.confirmFollowUp,
     confirmReportAssistant: outpatientScenarioRouter.confirmReportAssistant,
     routeVoiceTranscript: outpatientScenarioRouter.routeVoiceTranscript,

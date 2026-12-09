@@ -74,6 +74,7 @@ interface CachedBoundTemplate {
   templateHtml: string;
   templateDefinition: string;
   prepared: PreparedOutpatientEmrTemplate;
+  chapters: VoiceOutpatientRecognitionTemplate['chapters'];
 }
 
 const boundTemplates = new WeakMap<VoiceOutpatientEmrStartContext, CachedBoundTemplate>();
@@ -135,10 +136,10 @@ export async function prepareVoiceOutpatientRecognitionTemplate(
     snapshotId: parsed.snapshotId, policyRevision: parsed.fieldPolicy?.revision, ruleSetVersion: parsed.fieldPolicy?.ruleSetVersion };
   if (!matchesVoiceOutpatientRecognitionTemplate(identity, context)
     || templateHtml !== context.template.templateHtml || templateDefinition !== context.template.templateDefinition) return;
-  boundTemplates.set(toRaw(context), { prepared, identity, templateHtml, templateDefinition });
   const modelFields = parsed.targetFields.filter(field => field.aiSuitable);
   const modelTemplate = { ...parsed, targetFields: modelFields };
   const chapters = buildOutpatientEmrDocument(modelTemplate, false, prepared.source.templateDefinition);
+  boundTemplates.set(toRaw(context), { prepared, identity, templateHtml, templateDefinition, chapters });
   const profiles = resolveOutpatientEmrFieldPromptProfiles(modelFields);
   return {
     identity: { ...identity, targetFieldIds: [...identity.targetFieldIds] },
@@ -154,7 +155,7 @@ export async function prepareVoiceOutpatientRecognitionTemplate(
 
 /** The confirmed field map and source document grammar are the only inputs to the displayed chapters. */
 export function buildVoiceOutpatientEmrDocument(
-  template: VoiceOutpatientRecognitionTemplate, fieldValues: Readonly<Record<string, string | null>> = {},
+  template: Pick<VoiceOutpatientRecognitionTemplate, 'identity' | 'chapters'>, fieldValues: Readonly<Record<string, string | null>> = {},
 ): VoiceOutpatientEmrDocument {
   const displayValues = { ...fieldValues };
   for (const chapter of template.chapters) {
@@ -172,6 +173,12 @@ export function buildVoiceOutpatientEmrDocument(
       text: renderVoiceOutpatientEmrChapter(chapter, displayValues),
     })),
   };
+}
+
+/** Open the same empty document as voice recognition from an already authorized template. */
+export function getPreparedVoiceOutpatientEmrDocument(context: VoiceOutpatientEmrStartContext): VoiceOutpatientEmrDocument | undefined {
+  const entry = boundTemplates.get(toRaw(context));
+  if (entry && getPreparedVoiceOutpatientTemplate(context)) return buildVoiceOutpatientEmrDocument(entry);
 }
 
 export function buildVoiceOutpatientEmrInitialDraft(

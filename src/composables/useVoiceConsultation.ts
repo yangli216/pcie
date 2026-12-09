@@ -11,7 +11,8 @@ import { checkRequestSignal, createRequestControl } from '@shared/lib/requestCon
  * @module composables/useVoiceConsultation
  */
 
-import type { VoiceOutpatientEmrStartContext } from '@features/outpatient-emr/types';
+import { getOutpatientEmrTemplateMode, type OutpatientEmrTemplateMode } from '@features/outpatient-emr/lib/outpatientEmrTemplateMode';
+import type { DiscardedOutpatientTemplateRound, VoiceOutpatientEmrStartContext } from '@features/outpatient-emr/types';
 import {
   buildVoiceOutpatientEmrDocument, buildVoiceOutpatientEmrDraftAndDocument, hashVoiceOutpatientRecognitionTemplate, matchesVoiceOutpatientRecognitionTemplate,
   prepareVoiceOutpatientRecognitionTemplate, type VoiceOutpatientRecognitionTemplate,
@@ -67,6 +68,8 @@ export type { VoiceEditorSnapshot } from '@features/voice-consultation';
 export interface VoiceConsultationOptions {
   /** 当前患者信息 */
   currentPatient: Ref<AppPatient | null>;
+  discardOutpatientTemplateRound?: () => DiscardedOutpatientTemplateRound;
+  outpatientTemplateMode?: Readonly<Ref<OutpatientEmrTemplateMode>>;
   voiceOutpatientEmrContext?: Readonly<Ref<VoiceOutpatientEmrStartContext | null>>;
   /** 服务端纵向患者记忆；只作为本次问诊核对线索。 */
   patientMemoryBrief?: Ref<PatientMemoryBrief | null>;
@@ -82,9 +85,10 @@ export interface VoiceConsultationOptions {
   };
 }
 
-function getCurrentPatientVitalSource(patient: AppPatient | null): string {
+function getCurrentPatientVitalSource(patient: AppPatient | null, useHisTemplate: boolean): string {
   const vitalSigns = patient?.currentVitalSigns || patient?.clinical?.currentVitalSigns;
   if (!vitalSigns) return '';
+  if (useHisTemplate) return JSON.stringify(vitalSigns);
   return formatPhysicalExamVitalTemplate({
     ...(typeof vitalSigns.temperature === 'number' ? { temperature: String(vitalSigns.temperature) } : {}),
     ...(typeof vitalSigns.pulseRate === 'number'
@@ -135,6 +139,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
   } = options;
 
   const { exitWork } = workMode;
+  const requiresHisTemplate = () => (options.outpatientTemplateMode?.value ?? getOutpatientEmrTemplateMode()) === 'dynamic';
 
   const intentRecognition = useVoiceIntentRecognition();
   const intentResult = ref<ClinicalResultInput | null>(null);
@@ -172,6 +177,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     const entry = loadVoiceConsultationCacheEntry(consultationId, getVoiceConsultationCacheScope(patient));
     if (!entry || entry.intentResult.voiceTemplateError) return null;
     const session = options.voiceOutpatientEmrContext?.value;
+    if (!session && requiresHisTemplate()) return null;
     const draft = entry.intentResult.voiceTemplateDraft;
     if (session ? !matchesVoiceOutpatientRecognitionTemplate(draft, session) : Boolean(draft)) return null;
     return entry;
@@ -285,13 +291,15 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
   /**
    * 写入取消/错误结果到后端，使 SDK 轮询能检测到终止信号
    */
-  async function writeCancelledResult(reason: string): Promise<void> {
+  async function writeCancelledResult(reason: string, release: DiscardedOutpatientTemplateRound): Promise<void> {
     try {
       await invoke('complete_consultation', {
+        ...(release.refillReceptionId && { refillReceptionId: release.refillReceptionId }),
         result: {
           consultationId: resolveVoiceConsultationId(currentPatient.value),
           timestamp: Date.now(),
           resultType: 'cancelled',
+          ...(release.releasedVoiceRequestId && { releasedVoiceRequestId: release.releasedVoiceRequestId }),
           requestId: `voice-cancelled-${Date.now()}`,
           reason,
         },
@@ -387,7 +395,8 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     const ownerScope = getVoiceConsultationCacheScope(currentPatient.value);
     const consultationId = currentConsultationId();
     const templateContext = options.voiceOutpatientEmrContext?.value;
-    const isOwnerCurrent = () => templateContext === options.voiceOutpatientEmrContext?.value && currentToken === processingToken && consultationId === currentConsultationId()
+    const dynamicMode = requiresHisTemplate();
+    const isOwnerCurrent = () => dynamicMode === requiresHisTemplate() && templateContext === options.voiceOutpatientEmrContext?.value && currentToken === processingToken && consultationId === currentConsultationId()
       && ownerScope === getVoiceConsultationCacheScope(currentPatient.value);
     const isCurrent = () => isOwnerCurrent() && !control.signal.aborted;
     const failGeneration = (message: string) => {
@@ -403,6 +412,11 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
         return;
       }
       if (!isCurrent()) return;
+
+      if (!templateContext && requiresHisTemplate()) {
+        showToast('请在 HIS 打开本次门诊病历，再启动语音问诊以获取模板。', 'error');
+        return;
+      }
 
       retryInput = { audio: audioBlob, text: transcribedText, scope: ownerScope, visit: consultationId, template: templateContext };
       consultationRoundId.value = crypto.randomUUID();
@@ -446,7 +460,6 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
       intentRecognition.addTranscript(transcribedText);
       const patient = currentPatient.value;
       let outpatientTemplate: VoiceOutpatientRecognitionTemplate | undefined;
-      let voiceTemplateError: string | undefined;
       if (templateContext) {
         try {
           outpatientTemplate = await control.wait(prepareVoiceOutpatientRecognitionTemplate(
@@ -455,10 +468,14 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
         } catch (error) {
           checkRequestSignal(control.signal);
           console.warn('[VoiceConsultation] Outpatient template preparation failed:', error);
-          voiceTemplateError = '本次门诊模板准备失败，已保留语音病历。';
         }
         if (!isCurrent()) return;
-        const restored = outpatientTemplate && cached?.transcribedText === normalizedText
+        if (!outpatientTemplate) {
+          timing.finish('failed');
+          failGeneration('本次门诊模板准备失败，请确认 HIS 病历已打开后重试。');
+          return;
+        }
+        const restored = cached?.transcribedText === normalizedText
           ? restoreTemplateFields(cached.intentResult, outpatientTemplate, templateContext) : null;
         if (restored) {
           intentSource.value = 'cache';
@@ -482,7 +499,6 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
       const result = await control.wait(intentRecognition.processTranscript(transcribedText, {
         signal: control.signal,
         ...(outpatientTemplate ? { outpatientTemplate } : {}),
-        ...(voiceTemplateError ? { skipTranscriptTestCache: true } : {}),
         consultationId,
         timing,
         memoryContext: buildPatientMemoryPromptContext(options.patientMemoryBrief?.value, {
@@ -502,7 +518,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
           familyHistory: getPatientContextFamilyHistory(patient) || null,
           gender: getPatientContextGenderText(patient) || null,
           ageText: getPatientContextAgeText(patient) || null,
-          vitals: getCurrentPatientVitalSource(patient) || null,
+          vitals: getCurrentPatientVitalSource(patient, Boolean(outpatientTemplate)) || null,
         },
         onProgress: ({ result: partialResult }) => {
           if (!isCurrent()) return;
@@ -524,15 +540,14 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
       }
 
       isProcessingVoice.value = false;
-      const completedResult = voiceTemplateError ? { ...result, voiceTemplateError } : result;
       writeCache({
         consultationId, ownerScope,
         transcribedText: normalizedText,
-        intentResult: completedResult,
+        intentResult: result,
         savedAt: Date.now(),
       });
       intentSource.value = 'llm';
-      intentResult.value = cloneClinicalResultInput(completedResult);
+      intentResult.value = cloneClinicalResultInput(result);
 
       console.log('[VoiceConsultation] Intent recognition completed successfully');
     } catch (err: unknown) {
@@ -561,48 +576,40 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     await handleVoiceStop(input.audio, input.text);
   }
 
-  const stopOwnerWatch = watch(() => [getVoiceConsultationCacheScope(currentPatient.value), currentConsultationId(), options.voiceOutpatientEmrContext?.value],
+  const stopOwnerWatch = watch(() => [getVoiceConsultationCacheScope(currentPatient.value), currentConsultationId(), options.voiceOutpatientEmrContext?.value, requiresHisTemplate()],
     () => { if (activeRequest) resetVoiceSessionState(); }, { flush: 'sync' });
   if (getCurrentScope()) onScopeDispose(() => { stopOwnerWatch(); resetVoiceSessionState(); });
 
-  /**
-   * 处理语音错误
-   *
-   * @param err - 错误信息
-   */
-  async function handleVoiceError(err: unknown): Promise<void> {
+  async function discardVoiceRound(reason: string): Promise<boolean> {
+    const visit = currentConsultationId();
+    const owner = getVoiceConsultationCacheScope(currentPatient.value);
+    const release = options.discardOutpatientTemplateRound?.() ?? {};
     resetVoiceSessionState();
-    clearCache(resolveVoiceConsultationId(currentPatient.value));
+    clearCache(visit);
+    const token = processingToken;
+    const reported = writeCancelledResult(reason, release);
+    // A new lookup on this reception must start after the previous authorization is released.
+    if (release.refillReceptionId) await reported;
+    return token === processingToken && visit === currentConsultationId()
+      && owner === getVoiceConsultationCacheScope(currentPatient.value);
+  }
+
+  async function handleVoiceError(err: unknown): Promise<void> {
     trackError('voice_recording_error', err, withConsultationId());
     const errMessage = formatUserFacingError(err, { fallback: '录音出错，请检查麦克风权限后重试。' });
     showToast(`录音出错: ${errMessage}`, 'error');
-    await writeCancelledResult(`录音出错: ${errMessage}`);
-    exitWork('error');
+    if (await discardVoiceRound(`录音出错: ${errMessage}`)) await exitWork('error');
   }
 
-  /**
-   * 医生在音频审核态主动放弃本轮语音问诊。
-   * 这里只负责业务状态与取消结果，返回患者胶囊由 App 的统一窗口出口编排。
-   */
   async function abandonVoiceCapture(): Promise<void> {
     trackClick('voice_recording_abandon', withConsultationId());
-    resetVoiceSessionState();
-    clearCache(resolveVoiceConsultationId(currentPatient.value));
-    void writeCancelledResult('用户主动放弃语音问诊采集');
+    await discardVoiceRound('用户主动放弃语音问诊采集');
   }
 
-  // ========== 结果处理 ==========
-
-  /**
-   * 取消病历结果
-   */
   async function cancelVoiceResult(): Promise<void> {
     trackClick('voice_result_cancel', withConsultationId());
     trackRecommendationAction('record', 'voice-record', 'rejected');
-    resetVoiceSessionState();
-    clearCache(resolveVoiceConsultationId(currentPatient.value));
-    void writeCancelledResult('用户取消语音问诊结果');
-    await exitWork('cancelled');
+    if (await discardVoiceRound('用户取消语音问诊结果')) await exitWork('cancelled');
   }
 
   // ========== 导出 ==========

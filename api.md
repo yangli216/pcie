@@ -695,6 +695,22 @@ http://127.0.0.1:8081/api/consultation/assist
 }
 ```
 
+### 从接诊胶囊打开复诊配药
+
+先接诊再点“语音问诊”时，HIS 在下节的 `start-voice` 请求中传入本次 `outpatientEmr`。医生随后点击“复诊配药”，首屏、编辑器和回写直接复用这次绑定。
+
+仅通过 `POST /api/consultation/receive` 接诊的 HIS 也可在患者对象中传入本次 `idVis` 和同样的六字段 `outpatientEmr`。SDK 写法为 `mh.receivePatient(idPi, { idVis, outpatientEmr })`。新的接诊取代上一接诊提供的模板。两个入口都未传入模板时，支持按需读取的 SDK 可在医生点击配药时提供当前模板；动态模板模式必须取得本次模板才能开始生成。固定模板模式可以使用预定义病历。
+
+支持按需读取的 SDK 在接诊时发送布尔值 `requestRefillTemplateOnDemand: true`。本次明确提供 `idPi`、`idVis` 且尚未传入模板时，Bridge 在接诊响应和本机 `receive-patient` 事件中附加一次接诊专用的随机 `refillReceptionId`。SDK 在已握手的事件 WebSocket 发送 `{"type":"refill-template-subscribe","refillReceptionId":"…"}`。医生点击复诊配药时，桌面调用 `request_chronic_refill_template`，携带该接诊标识及对应的患者、就诊 ID。Bridge 只向该接诊订阅投递 `{"type":"refill-template-request","lookupId":"…"}`。请求仅含本轮随机标识，不写入病历结果或断线回放。
+
+SDK 调用 `POST /api/consultation/refill-template`，JSON 正文包括 `refillReceptionId`、`lookupId` 和 `outpatientEmr`。模板采用同一组六字段，未取得可用模板时显式传 `null`。成功响应为 HTTP 200，正文为 `{"status":"success"}`。身份已失效、重复或超时的回复为 409，模板格式错误为 400。桌面等待约两秒供本次接诊的浏览器领取请求。已领取时，从领取起最多等待六秒供 HIS 导出并回传模板。超时日志区分未领取和已领取未答复，过期答复按失败记入联调日志。白云动态模板模式下，未订阅、无可用模板或超时时提示医生重新取模板，切换接诊会使旧回复失效。同一患者、同次就诊启动或重复打开语音时保留接诊取模板资格。重新接诊、切换患者或就诊、结束接诊时，该资格失效。接诊日志用布尔字段 `refillTemplateOnDemand` 表示本次是否签发按需查询资格。接诊票据与查询标识不进入联调日志。
+
+白云接诊按钮连续发起 `stop` 和 `receivePatient`。启用按需模板的 SDK 会在上一笔停止请求结束后发送此次接诊，避免网络到达次序倒置。停止已有接诊产生的 `cancelled` 事件带 `stoppedRefillReceptionTraceId`，对应被停止的按需接诊的公开 HTTP `traceId`，此前未启用按需查询时为 `null`。SDK 按接诊区分取消事件，包含同一患者、同一就诊的重新接诊。空闲状态收到 `stop` 时，Bridge 仍响应停止并清理桌面状态，此时没有可向浏览器通知取消的旧接诊。
+
+医生放弃本轮结果或语音采集时，桌面在 `complete_consultation` 的 IPC 参数中携带当前接诊的 `refillReceptionId`。若本轮还绑定了语音模板，取消结果中的可选 `releasedVoiceRequestId` 标记要释放的语音请求，供分开的医生站 SDK 实例匹配。与本次接诊匹配的取消事件携带公开的 `releasedRefillReceptionTraceId` 和 `releasedRefillLookupSequence`。按需查询消息的可选 `lookupSequence` 从本次接诊的 1 开始递增，SDK 据此释放已取消轮次的查询和回写授权，并保留同一接诊重新取得当前文书的能力。票据本身仅在本机 IPC 和已有的接诊查询接口中使用。
+
+由这一接诊模板生成的组合 `record-confirmed` 带顶层 `templateBindingSource: "reception"`。SDK 按接诊时登记的就诊、请求、模板和字段范围核验它，HIS 继续用原来的回填及回执流程。通过 `startVoice` 绑定的模板仍按语音入口核验。
+
 ### 6.3 `POST /api/consultation/start-voice`
 
 用途：启动语音接诊胶囊，并可选同步当前患者上下文。
@@ -755,13 +771,14 @@ http://127.0.0.1:8081/api/consultation/start-voice
 
 实现说明：
 
-1. 如果请求体为空，则沿用桌面端当前内存中的患者上下文。
+1. 请求体为空或为 `{}` 时，沿用桌面端当前内存中的患者上下文。
 2. 如果当前桌面端没有患者上下文，前端会提示先接诊患者。
 3. 语音结果最终通过 `/api/consultation/events/ws` 推送。
-4. 未诊毕且未放弃时，同一患者、同一就诊再次调用优先唤起已有语音结果页，包括生成中、部分病历和待核对结果；收起后恢复同一现场，不重启采集或生成，不重新准备或替换已绑定的 `outpatientEmr / requestId`。本地 Bridge 保留同次就诊的结果和事件队列，已有回写仍按原 `requestId` 接收回执。SDK 同次重复调用保留原模板回写范围、`requestId` 和事件去重游标，仍发送启动请求以唤起窗口，协议拉起的 `voice-consultation` 深链也走相同的身份与现场判断；收到本次放弃事件或执行结束就诊后清理此绑定。省略患者上下文或就诊 ID 时沿用当前上下文；明确不同患者或就诊不能复用旧现场，结束就诊或明确放弃后按新会话处理。当前接诊切换到其他患者后，上一患者的语音缓存失效，之后切回也会重新开始。
+   首次 `startVoice` 触发接诊时，医生可在胶囊中直接选择“复诊配药”。若该调用携带 `outpatientEmr`，复诊结果页使用此次传入的模板，最终回写沿用其 `requestId` 和 `targetFieldIds`。
+4. 未诊毕且未放弃时，同一患者、同一就诊再次调用优先唤起已有语音结果页，包括生成中、部分病历和待核对结果；收起后恢复同一现场，不重启采集或生成，不重新准备或替换已绑定的 `outpatientEmr / requestId`。本地 Bridge 保留同次就诊的结果和事件队列，已有回写仍按原 `requestId` 接收回执。动态模板模式下，首次启动缺少模板时，同次就诊可重新调用 `startVoice` 补传首个有效模板；SDK 按这份模板的请求和字段范围接收回写。SDK 同次重复调用保留原模板回写范围、`requestId` 和事件去重游标，仍发送启动请求以唤起窗口，协议拉起的 `voice-consultation` 深链也走相同的身份与现场判断；收到本次放弃事件或执行结束就诊后清理此绑定。省略患者上下文或就诊 ID 时沿用当前上下文；明确不同患者或就诊不能复用旧现场，结束就诊或明确放弃后按新会话处理。当前接诊切换到其他患者后，上一患者的语音缓存失效，之后切回也会重新开始。
 5. 桌面端在接诊上下文校验通过并准备打开语音问诊页时，上报一次 `voice_consultation` 功能调用事件；同一就诊再次显式触发语音问诊入口按新调用计数，后续提交语音日志不再补记功能统计。
 6. 桌面端进入语音流程前会先复用接诊阶段已获取的当前就诊信息和本次门诊病历文本；当 `loadClinicMedicalRecord.applyList[].items[].sdApply === "3"` 表示存在已出报告时，再通过 HIS Adapter 调用 PHIS 报告结果服务 `api/phis.aiInpatientEmrContextService/buildOutpatientFollowUpReportResults`。若本次病历文本和至少一份已报告且有实际结果内容的检验/检查结果均存在，则进入统一报告工作台；医生可自行选择仅查看原始报告、触发 AI 解读，或直接升级到报告回诊后续方案。若已执行解读，后续方案优先使用其结构化处置结论；未执行时使用本次病历和结构化原始报告。诊断只作为可选参考，不再阻断取数或报告解读。否则继续原语音录音问诊。
-编码源传输（六字段结构不变）：`templateHtml` 可使用精确前缀 `data:text/html;charset=utf-8;base64,`，此时 `templateDefinition` 必须同时使用 `data:application/json;charset=utf-8;base64,`；不自动猜测无标记 Base64，不接受混合或其他 data URI。SDK 的 `prepareOutpatientEmrTemplate` 只封装不解码；桌面端调用 PCIE Server 的签名 `/v1/client/outpatient-emr/templates/decode`，服务端进行严格 Base64/UTF-8、1 MiB/份及 HTML/章节 JSON 数组校验。解码错误在快照/模型调用前停止。hash 始终以解码原文字节计算，快照登记可发送同一编码源由服务端解码校验。解码响应供桌面显示，远端保密依赖 HTTPS，编码与签名都不能替代 TLS。本地 `start-voice`、`outpatient/emr/analyze` 各接受最大 4 MiB JSON 正文，其他 Bridge 上限保持原有配置。独立门诊分析与语音共用这一入口规范。
+编码源传输（六字段结构不变）：`templateHtml` 可使用精确前缀 `data:text/html;charset=utf-8;base64,`，此时 `templateDefinition` 必须同时使用 `data:application/json;charset=utf-8;base64,`；不自动猜测无标记 Base64，不接受混合或其他 data URI。SDK 的 `prepareOutpatientEmrTemplate` 只封装不解码；桌面端调用 PCIE Server 的签名 `/v1/client/outpatient-emr/templates/decode`，服务端进行严格 Base64/UTF-8、1 MiB/份及 HTML/章节 JSON 数组校验。解码错误在快照/模型调用前停止。hash 始终以解码原文字节计算，快照登记可发送同一编码源由服务端解码校验。解码响应供桌面显示，远端保密依赖 HTTPS，编码与签名都不能替代 TLS。本地 `consultation/receive`、`consultation/start-voice` 和 `outpatient/emr/analyze` 各接受最大 4 MiB JSON 正文，其他 Bridge 上限保持原有配置。独立门诊分析与语音共用这一入口规范。
 
 7. 携带 `outpatientEmr` 时，模板规格在本次语音会话开始前固定，并立即通过签名接口向 PCIE Server 查询模板；未命中时解析并登记。每次新启动均发起查询，已有同模板本地草稿时也读取服务端。语音采集中重复调用会查询当前会话绑定的模板，并继续当前录音会话。确认转写和从持久化缓存重建结果时再次核对规则及快照记录 ID，已删除的模板停止加载。启动查询失败会提示并允许继续录音，确认转写后重试。录音和转写核对在紧凑窗口内完成。进入语音问诊主界面后，左侧在原有病历编辑器中按源模板的临床章节顺序展示。首次语音结构化流同时输入已确认的转写和本次模板，按稳定的章节 ID 和原始控件 ID 返回有依据的模板回填值及相应标注，由本次模板组成正文。含自定义章节、同名章节或映射到同一标准字段的章节时，各章仍可独立核对。常规完成直接复用这批值，未填写项可为空。对于在结果页单独生成的模板字段，收起再打开时按同一完整请求及本次核对的快照与规则版本复用已完成结果，恢复医生修改。结果页在生成、完成和重试期间持续展示同一份语音主病历，医生可直接编辑或清空。确认时，`outpatientRecord` 中已绑定的标准段从本次所选控件派生。全文绑定使用已核对的控件文本，复合绑定按元数据顺序以“字段名：值”组合。兼容正文使用医生核对的段落，结构化叶子和字典按各自的 `data-id` 返回值及编码。标准病历的预置文本只用于其原有上下文；HIS 的可写范围以本次 `targetFieldIds` 及解析得到的实际可写字段为准。即使兼容绑定与模板字段同名，也须省略只读或不在白名单内的源字段。初始模板草稿就绪即可提交已有字段。医生修订已选复合章节后，本次回写须等该次修订映射到模板控件；映射失败或改字无可承载的字段时保留修订并提示医生核对，不能静默漏发。取消选择该章后可单独提交其他内容。宣教字段仅承载控件正文，模板附带的固定文字由模板呈现。已填写的矛盾项仍需修正。一键回写使用当前医生核对的模板字段与已选诊断、医嘱及标准病历范围合并，只发送唯一一条同 requestId 的结果，并在原页等待一次回执。映射字段随病历范围过滤，未映射模板字段保持显式 targetFieldIds 范围。
 

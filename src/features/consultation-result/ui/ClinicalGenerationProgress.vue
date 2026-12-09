@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import Icon from '@shared/ui/Icon.vue';
 import type {
+  ClinicalResultChannel,
   ClinicalResultGenerationState,
   ClinicalResultRecommendationType,
 } from '@features/clinical-result';
@@ -11,6 +12,8 @@ import {
 } from '../model/clinicalGenerationProgress';
 
 const props = defineProps<{
+  channel: ClinicalResultChannel;
+  chronicRefillTemplateRecord?: boolean;
   generation?: ClinicalResultGenerationState;
   treatmentLoading: boolean;
   treatmentStates: Record<ClinicalResultRecommendationType, ClinicalTreatmentGenerationStatus>;
@@ -18,6 +21,8 @@ const props = defineProps<{
 }>();
 
 const progress = computed(() => buildClinicalGenerationProgress({
+  channel: props.channel,
+  chronicRefillTemplateRecord: props.chronicRefillTemplateRecord,
   generation: props.generation,
   treatmentLoading: props.treatmentLoading,
   treatmentStates: props.treatmentStates,

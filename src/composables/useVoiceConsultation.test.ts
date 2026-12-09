@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 import type { AppPatient } from '@/types/appState';
 
@@ -80,6 +80,8 @@ const result = {
 };
 
 describe('useVoiceConsultation result navigation ordering', () => {
+  beforeEach(() => vi.stubEnv('VITE_OUTPATIENT_EMR_TEMPLATE_MODE', 'fixed'));
+  afterEach(() => vi.unstubAllEnvs());
   it('ends a stalled round within the total budget, preserves its partial result and retries only on request', async () => {
     vi.useFakeTimers();
     const patient = ref<AppPatient>({ idPi: 'SYN-TIMEOUT' } as AppPatient);
@@ -142,6 +144,28 @@ describe('useVoiceConsultation result navigation ordering', () => {
       expect(api.isProcessingVoice.value).toBe(false); expect(api.intentResult.value).toBeNull();
     } finally { api.resetVoiceSessionState(); vi.useRealTimers(); }
   });
+  it('rejects a late fixed-format draft when the same visit receives a dynamic template ticket', async () => {
+    const mode = ref<'dynamic' | 'fixed'>('fixed');
+    let finish!: (draft: typeof result) => void;
+    let signal!: AbortSignal;
+    mocks.processTranscript.mockImplementationOnce((_text, options) => {
+      signal = options.signal;
+      return new Promise(resolve => { finish = resolve; });
+    });
+    const api = useVoiceConsultation({
+      currentPatient: ref({ idPi: 'SYN-MODE' } as AppPatient), outpatientTemplateMode: mode,
+      showToast: vi.fn(), openVoiceConsultation: vi.fn(), workMode: { exitWork: vi.fn() },
+    });
+    const started = api.handleVoiceStop(new Blob([]), '合成转写');
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    mode.value = 'dynamic';
+    finish(result);
+    await started;
+    expect(signal.aborted).toBe(true);
+    expect(api.intentResult.value).toBeNull();
+    expect(mocks.persistCache).not.toHaveBeenCalled();
+  });
+
   it('opens the result view before enabling processing state', async () => {
     let currentView = 'voice-interaction';
     let api: ReturnType<typeof useVoiceConsultation>;
@@ -430,23 +454,37 @@ describe('confirmed voice transcript template preparation', () => {
     } finally { prepare.mockRestore(); }
   });
 
-  it('keeps the original note if template preparation fails and exposes only the template failure status', async () => {
-    const { api } = templateRound();
-    const failure = new Error('private fixture source');
-    const prepare = vi.spyOn(templates, 'prepareVoiceOutpatientRecognitionTemplate').mockRejectedValueOnce(failure);
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('requires a current HIS template before using a historical fixed-format draft or starting recognition', async () => {
+    const { api, current, openVoiceConsultation } = templateRound();
+    current.value = null;
+    vi.mocked(loadVoiceConsultationCacheEntry).mockReturnValue({
+      consultationId: 'visit-1', ownerScope: 'patient-1', transcribedText: '合成转写', savedAt: Date.now(), intentResult: result,
+    });
     try {
+      await expect(api.resumeCachedVoiceResult()).resolves.toBe(false);
+      await api.handleVoiceStop(new Blob([]), '合成转写');
+      expect(openVoiceConsultation).not.toHaveBeenCalled();
+      expect(mocks.processTranscript).not.toHaveBeenCalled();
+      expect(mocks.persistCache).not.toHaveBeenCalled();
+    } finally { vi.mocked(loadVoiceConsultationCacheEntry).mockReset(); }
+  });
+
+  it.each(['throws', 'empty'])('keeps the confirmed transcript for retry if preparation %s', async failure => {
+    const { api, prepared } = templateRound();
+    const prepare = vi.spyOn(templates, 'prepareVoiceOutpatientRecognitionTemplate');
+    if (failure === 'throws') prepare.mockRejectedValueOnce(new Error('private fixture source'));
+    else prepare.mockResolvedValueOnce(undefined);
+    prepare.mockResolvedValueOnce(prepared);
+    try {
+      await api.handleVoiceStop(new Blob([]), '保留医生确认的转写');
+      expect(mocks.processTranscript).not.toHaveBeenCalled();
+      expect(mocks.persistCache).not.toHaveBeenCalled();
+      expect(api.intentResult.value?.generation).toMatchObject({ status: 'error', message: expect.stringContaining('重试') });
+      expect(api.intentResult.value?.chiefComplaint).toBe('');
       mocks.processTranscript.mockResolvedValueOnce(result);
-      await api.handleVoiceStop(new Blob(['audio']), '保留原语音病历');
-      expect(mocks.processTranscript).toHaveBeenCalledOnce();
-      expect(mocks.processTranscript).toHaveBeenCalledWith('保留原语音病历', expect.objectContaining({ skipTranscriptTestCache: true }));
-      expect(api.intentResult.value?.chiefComplaint).toBe(result.chiefComplaint);
-      expect(api.intentResult.value?.voiceTemplateError).toContain('门诊模板准备失败');
-      expect(api.intentResult.value?.voiceTemplateError).not.toContain('private');
-      expect(api.intentResult.value?.voiceTemplateDraft).toBeUndefined();
-      expect(result).not.toHaveProperty('voiceTemplateError');
-      expect(warn).toHaveBeenCalledWith('[VoiceConsultation] Outpatient template preparation failed:', failure);
-    } finally { prepare.mockRestore(); warn.mockRestore(); }
+      await api.retryVoiceGeneration();
+      expect(mocks.processTranscript).toHaveBeenCalledExactlyOnceWith('保留医生确认的转写', expect.objectContaining({ outpatientTemplate: prepared }));
+    } finally { prepare.mockRestore(); }
   });
 
   it('ignores the old preparation when a new template request replaces the same visit', async () => {

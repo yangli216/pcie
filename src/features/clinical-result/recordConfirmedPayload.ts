@@ -16,6 +16,7 @@ import { resolvePhisMedicineServiceCode } from '@/services/his/phisMedicineServi
 import type { ClinicalResultChannel } from './clinicalResultContract';
 import {
   buildOutpatientRecord,
+  buildTemplateSourceRecord,
   type OutpatientRecord,
 } from './outpatientRecord';
 import {
@@ -410,6 +411,8 @@ export interface BuildRecordConfirmedPayloadInput {
   pastMedicalHistory: string;
   familyHistory?: string;
   outpatientRecord?: Partial<OutpatientRecord>;
+  /** Keep the current template's supplied text when producing compatibility bindings. */
+  useTemplateSourceRecord?: boolean;
   personalHistory?: string;
   menstrualHistory?: string;
   maritalReproductiveHistory?: string;
@@ -473,8 +476,9 @@ export function buildRecordConfirmedPayload(
     ageText: patientAgeText,
     ageYears: patientAgeYears,
   });
+  const buildRecord = input.useTemplateSourceRecord ? buildTemplateSourceRecord : buildOutpatientRecord;
   const fullOutpatientRecord = resultType === 'record-confirmed'
-    ? buildOutpatientRecord({
+    ? buildRecord({
         chiefComplaint: outpatientRecord?.chiefComplaint || chiefComplaint,
         historyOfPresentIllness: outpatientRecord?.historyOfPresentIllness || historyOfPresentIllness,
         pastMedicalHistory: outpatientRecord?.pastMedicalHistory || pastMedicalHistory,

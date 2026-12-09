@@ -7,6 +7,8 @@ use std::io;
 use std::time::Instant;
 use tauri::{Emitter, Manager};
 
+use crate::refill_templates::{LookupOutcome, ReplyStatus, Subscription};
+use uuid::Uuid;
 use crate::{
     append_consultation_event, clear_consultation_events,
     commands::his_integration_log::{self, HisIntegrationLogInput},
@@ -52,7 +54,7 @@ fn summarize_outpatient_emr_for_his_log(
     })
 }
 
-fn summarize_start_voice_for_his_log(patient: Option<&PatientInfo>) -> serde_json::Value {
+fn summarize_template_patient_for_his_log(patient: Option<&PatientInfo>) -> serde_json::Value {
     let outpatient_emr = patient.and_then(|item| item.extra.get("outpatientEmr"));
     let target_field_count = outpatient_emr
         .and_then(|value| value.get("targetFieldIds"))
@@ -621,6 +623,21 @@ pub struct PatientRiskData {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+fn prepare_received_patient_context(state: &SharedAppState, patient: &PatientInfo, supports_lookup: bool, receive_trace_id: &str) -> actix_web::Result<Option<Uuid>> {
+    use actix_web::error::{ErrorBadRequest, ErrorInternalServerError};
+    validate_patient_outpatient_emr_template(Some(patient)).map_err(ErrorBadRequest)?;
+    let mut current = state.current_consultation.lock()
+        .map_err(|_| ErrorInternalServerError("接诊上下文不可用"))?;
+    clear_consultation_events(state).map_err(ErrorInternalServerError)?;
+    let identity = patient.id_vis.as_deref()
+        .filter(|visit| !visit.is_empty() && visit.trim() == *visit)
+        .filter(|_| supports_lookup && !patient.extra.contains_key("outpatientEmr") && !patient.id_pi.trim().is_empty())
+        .map(|visit| (patient.id_pi.as_str(), visit, receive_trace_id));
+    let id = state.refill_templates.receive(identity);
+    *current = Some(patient.clone());
+    Ok(id)
+}
+
 async fn receive_patient(
     data: web::Json<PatientInfo>,
     app_handle: web::Data<tauri::AppHandle>,
@@ -632,19 +649,30 @@ async fn receive_patient(
         return response;
     }
 
-    let patient = data.into_inner();
-    let request_summary = summarize_for_his_log(&patient);
-    println!(
-        "Received patient reception request for patient ID: {}",
-        patient.id_pi
-    );
-
-    {
-        let mut current = state.current_consultation.lock().unwrap();
-        *current = Some(patient.clone());
-    }
-    if let Err(error) = clear_consultation_events(state.get_ref()) {
-        eprintln!("Failed to clear consultation events: {}", error);
+    let mut patient = data.into_inner();
+    patient.extra.remove("refillReceptionId");
+    let supports_lookup = patient.extra.remove("requestRefillTemplateOnDemand") == Some(serde_json::Value::Bool(true));
+    let request_summary = if patient.extra.contains_key("outpatientEmr") {
+        summarize_template_patient_for_his_log(Some(&patient))
+    } else {
+        summarize_for_his_log(&patient)
+    };
+    let lookup_id = match prepare_received_patient_context(state.get_ref(), &patient, supports_lookup, &trace_id) {
+        Ok(id) => id,
+        Err(error) => {
+            let status = error.as_response_error().status_code();
+            let message = error.to_string();
+            let response = serde_json::json!({ "status": "error", "message": message, "traceId": trace_id });
+            record_bridge_log(
+                &app_handle, &trace_id, "consultation.receive", "POST", "/api/consultation/receive",
+                "error", status.as_u16(), started_at, Some(request_summary), Some(response.clone()),
+                Some(patient.id_pi.clone()), patient.id_vis.clone(), None, Some(message),
+            );
+            return HttpResponse::build(status).json(response);
+        }
+    };
+    if let Some(id) = lookup_id {
+        patient.extra.insert("refillReceptionId".into(), serde_json::json!(id));
     }
 
     // Emit event to Frontend
@@ -659,11 +687,13 @@ async fn receive_patient(
     }
 
     // Return response
-    let response_body = serde_json::json!({
+    let mut response_body = serde_json::json!({
         "status": "success",
         "consultationId": patient.id_pi,
         "traceId": trace_id
     });
+    let mut response_summary = response_body.clone();
+    response_summary["refillTemplateOnDemand"] = serde_json::json!(lookup_id.is_some());
     record_bridge_log(
         &app_handle,
         response_body["traceId"].as_str().unwrap_or_default(),
@@ -674,12 +704,13 @@ async fn receive_patient(
         200,
         started_at,
         Some(request_summary),
-        Some(response_body.clone()),
+        Some(response_summary),
         Some(patient.id_pi.clone()),
         Some(patient.id_pi.clone()),
         None,
         None,
     );
+    if let Some(id) = lookup_id { response_body["refillReceptionId"] = serde_json::json!(id); }
     HttpResponse::Ok().json(response_body)
 }
 
@@ -709,6 +740,7 @@ async fn start_consultation(
     // 1. Update State
     {
         let mut current = state.current_consultation.lock().unwrap();
+        state.refill_templates.revoke();
         *current = Some(patient.clone());
     }
     if let Err(error) = clear_consultation_events(state.get_ref()) {
@@ -758,7 +790,14 @@ async fn start_consultation(
 
 fn parse_start_voice_patient(data: &[u8]) -> Result<Option<PatientInfo>, serde_json::Error> {
     if data.is_empty() { return Ok(None); }
-    serde_json::from_slice::<PatientInfo>(data).map(Some)
+    serde_json::from_slice::<PatientInfo>(data).map(Some).or_else(|error| {
+        // The SDK posts {} for startVoice(). Only an actual empty JSON object can omit the patient.
+        if serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(data).is_ok_and(|fields| fields.is_empty()) {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn prepare_start_voice_context(
@@ -772,6 +811,9 @@ fn prepare_start_voice_context(
                 && incoming.id_vis.as_ref().is_none_or(|visit| Some(visit) == active.id_vis.as_ref())
         })
     });
+    if !same_encounter {
+        state.refill_templates.revoke();
+    }
     let cancelled = state.last_result.lock().map_err(|error| error.to_string())?
         .as_ref().is_some_and(|result| result.record["resultType"] == "cancelled");
     // Reopening an unfinished encounter must not erase a pending HIS writeback.
@@ -807,8 +849,8 @@ async fn start_voice_consultation(
             "status": "error", "message": "语音接诊请求必须是有效患者 JSON 或空正文", "traceId": trace_id,
         })),
     };
-    let request_summary = summarize_start_voice_for_his_log(patient.as_ref());
-    let voice_outpatient_emr = match validate_voice_outpatient_emr_request(patient.as_ref()) {
+    let request_summary = summarize_template_patient_for_his_log(patient.as_ref());
+    let voice_outpatient_emr = match validate_patient_outpatient_emr_template(patient.as_ref()) {
         Ok(value) => value,
         Err(message) => {
             let response_body = serde_json::json!({
@@ -944,6 +986,7 @@ async fn start_consultation_assist(
 
     {
         let mut current = state.current_consultation.lock().unwrap();
+        state.refill_templates.revoke();
         *current = Some(request.patient.clone());
     }
     if let Err(error) = clear_consultation_events(state.get_ref()) {
@@ -1385,7 +1428,7 @@ fn has_non_empty_clinical_fact(value: &serde_json::Value) -> bool {
     }
 }
 
-fn validate_voice_outpatient_emr_request(
+fn validate_patient_outpatient_emr_template(
     patient: Option<&PatientInfo>,
 ) -> Result<Option<VoiceOutpatientEmrTemplateInput>, &'static str> {
     let Some(patient) = patient else {
@@ -1400,6 +1443,10 @@ fn validate_voice_outpatient_emr_request(
     if visit_id.trim().is_empty() || visit_id != visit_id.trim() {
         return Err("动态门诊模板语音问诊的 idVis 必须非空且不能包含首尾空白");
     }
+    validate_refill_template(raw_template).map(Some)
+}
+
+fn validate_refill_template(raw_template: &serde_json::Value) -> Result<VoiceOutpatientEmrTemplateInput, &'static str> {
     let template = serde_json::from_value::<VoiceOutpatientEmrTemplateInput>(raw_template.clone())
         .map_err(|_| "outpatientEmr 必须且只能包含六个文档化字段")?;
     for value in [
@@ -1431,7 +1478,7 @@ fn validate_voice_outpatient_emr_request(
     if unique_target_ids.len() != template.target_field_ids.len() {
         return Err("outpatientEmr.targetFieldIds 不能包含重复字段 ID");
     }
-    Ok(Some(template))
+    Ok(template)
 }
 
 fn validate_simulated_voice_transcript_request(
@@ -1449,7 +1496,7 @@ fn validate_simulated_voice_transcript_request(
     }
 
     let template =
-        validate_voice_outpatient_emr_request(patient)?.ok_or("当前没有动态门诊模板语音会话")?;
+        validate_patient_outpatient_emr_template(patient)?.ok_or("当前没有动态门诊模板语音会话")?;
     if template.request_id != request.request_id {
         return Err("模拟语音转写 requestId 与当前模板会话不一致");
     }
@@ -1557,7 +1604,7 @@ fn validate_debug_complete_consultation(
     patient: Option<&PatientInfo>,
 ) -> Result<(), &'static str> {
     let template =
-        validate_voice_outpatient_emr_request(patient)?.ok_or("当前没有动态门诊模板语音会话")?;
+        validate_patient_outpatient_emr_template(patient)?.ok_or("当前没有动态门诊模板语音会话")?;
     let visit_id = patient
         .and_then(|value| value.id_vis.as_deref())
         .ok_or("当前动态门诊模板语音会话缺少 idVis")?;
@@ -2028,6 +2075,27 @@ async fn start_outpatient_emr_analysis(
     HttpResponse::Ok().json(response_body)
 }
 
+fn stop_current_consultation(state: &SharedAppState) -> Result<Option<String>, String> {
+    // Reception uses the same lock while replacing its owner and clearing history.
+    let mut current = state.current_consultation.lock().map_err(|error| error.to_string())?;
+    let stopped_trace = state.refill_templates.revoke();
+    let Some(patient) = current.take() else { return Ok(None); };
+    let id = patient.id_pi;
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as u64;
+    append_consultation_event(state, ConsultationResult {
+        status: Some("cancelled".into()),
+        consultation_id: id.clone(),
+        timestamp,
+        record: serde_json::json!({
+            "resultType": "cancelled",
+            "reason": "Consultation stopped by user",
+            "stoppedRefillReceptionTraceId": stopped_trace
+        }),
+    })?;
+    Ok(Some(id))
+}
+
 async fn stop_consultation(
     app_handle: web::Data<tauri::AppHandle>,
     state: web::Data<SharedAppState>,
@@ -2040,38 +2108,10 @@ async fn stop_consultation(
 
     println!("Received stop consultation request");
 
-    // 1. Update State + Write cancelled result for SDK polling
-    let consultation_id = {
-        let mut current = state.current_consultation.lock().unwrap();
-        let id = current
-            .as_ref()
-            .map(|p| p.id_pi.clone())
-            .unwrap_or_default();
-        *current = None;
-        id
-    };
-
-    // Write a cancelled result so SDK long-polling can detect the stop
-    {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        if let Err(error) = append_consultation_event(
-            state.get_ref(),
-            ConsultationResult {
-                status: Some("cancelled".to_string()),
-                consultation_id: consultation_id.clone(),
-                timestamp,
-                record: serde_json::json!({
-                    "resultType": "cancelled",
-                    "reason": "Consultation stopped by user"
-                }),
-            },
-        ) {
-            eprintln!("Failed to append cancelled consultation event: {}", error);
-        }
-    }
+    let consultation_id = stop_current_consultation(state.get_ref()).unwrap_or_else(|error| {
+        eprintln!("Failed to stop consultation: {}", error);
+        None
+    });
 
     // 2. Emit event to Frontend
     if let Some(window) = app_handle.get_webview_window("main") {
@@ -2102,11 +2142,85 @@ async fn stop_consultation(
         None,
         Some(response_body.clone()),
         None,
-        Some(consultation_id),
+        consultation_id,
         None,
         None,
     );
     HttpResponse::Ok().json(response_body)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefillSubscribe {
+    #[serde(rename = "type")]
+    kind: String,
+    refill_reception_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefillTemplateReply {
+    refill_reception_id: Uuid,
+    lookup_id: Uuid,
+    outpatient_emr: serde_json::Value,
+}
+
+async fn reply_refill_template(
+    data: web::Json<RefillTemplateReply>, state: web::Data<SharedAppState>, req: HttpRequest,
+) -> HttpResponse {
+    let started = Instant::now();
+    if let Err(response) = ensure_http_service_access(&state) { return response; }
+    let reply = data.into_inner();
+    let has_template = !reply.outpatient_emr.is_null();
+    let validated = if !has_template {
+        Ok(None)
+    } else {
+        validate_refill_template(&reply.outpatient_emr).map(|_| Some(reply.outpatient_emr))
+    };
+    let error = validated.as_ref().err().copied();
+    let reply_status = state.refill_templates.reply(reply.refill_reception_id, reply.lookup_id, validated);
+    if reply_status != ReplyStatus::Accepted {
+        let reason = if reply_status == ReplyStatus::Expired { "expired" } else { "stale" };
+        if let Some(app) = req.app_data::<web::Data<tauri::AppHandle>>() {
+            record_bridge_log(app, &his_integration_log::new_trace_id(),
+                "consultation.refillTemplateReply", "POST", "/api/consultation/refill-template", "error", 409, started,
+                None, Some(serde_json::json!({"replyStatus": reason, "hasTemplate": has_template})), None, None, None, None);
+        }
+        return HttpResponse::Conflict().json(serde_json::json!({"status":"error","message":"本次模板查询已失效"}));
+    }
+    if let Some(message) = error {
+        return HttpResponse::BadRequest().json(serde_json::json!({"status":"error","message":message}));
+    }
+    HttpResponse::Ok().json(serde_json::json!({"status":"success"}))
+}
+
+#[tauri::command]
+pub(crate) async fn request_chronic_refill_template(
+    app: tauri::AppHandle, state: tauri::State<'_, SharedAppState>,
+    refill_reception_id: Uuid, patient_id: String, visit_id: String,
+) -> Result<Option<serde_json::Value>, String> {
+    let started = Instant::now();
+    let outcome = state.refill_templates.request(refill_reception_id, &patient_id, &visit_id, std::time::Duration::from_secs(2), std::time::Duration::from_secs(6)).await;
+    let status = match &outcome {
+        Ok(LookupOutcome::Received(_)) => "received",
+        Ok(LookupOutcome::Empty) => "empty",
+        Ok(LookupOutcome::TimedOut { .. }) => "timeout",
+        Ok(LookupOutcome::Inactive) => "inactive",
+        Err(_) => "invalid-template",
+    };
+    let mut summary = serde_json::json!({"lookupStatus": status});
+    if let Ok(LookupOutcome::TimedOut { delivered }) = &outcome {
+        summary["deliveryStatus"] = if *delivered { "awaiting-reply" } else { "unclaimed" }.into();
+    }
+    record_bridge_log(&web::Data::new(app), &his_integration_log::new_trace_id(),
+        "consultation.refillTemplate", "IPC", "request_chronic_refill_template",
+        if outcome.is_err() { "error" } else { "success" }, if outcome.is_err() { 400 } else { 200 }, started,
+        None, Some(summary), None, None, None, None);
+    match outcome {
+        Ok(LookupOutcome::Received(template)) => Ok(Some(template)),
+        Ok(_) => Ok(None),
+        Err(message) => Err(message.to_owned()),
+    }
 }
 
 async fn consultation_events_ws(
@@ -2142,6 +2256,7 @@ async fn consultation_events_ws(
             last_event_id = current_event_id(&result);
         }
 
+        let mut refill_subscription: Option<Subscription> = None;
         let mut rx = state.result_tx.subscribe();
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
 
@@ -2155,8 +2270,12 @@ async fn consultation_events_ws(
                             }
                         }
                         Some(Ok(actix_ws::Message::Text(text))) => {
-                            if text.trim().eq_ignore_ascii_case("ping") && session.text("pong").await.is_err() {
-                                break 'ws;
+                            if text.trim().eq_ignore_ascii_case("ping") {
+                                if session.text("pong").await.is_err() { break 'ws; }
+                            } else if let Ok(message) = serde_json::from_str::<RefillSubscribe>(&text) {
+                                if message.kind == "refill-template-subscribe" {
+                                    refill_subscription = state.refill_templates.subscribe(message.refill_reception_id);
+                                }
                             }
                         }
                         Some(Ok(actix_ws::Message::Close(reason))) => {
@@ -2173,6 +2292,24 @@ async fn consultation_events_ws(
                             break 'ws;
                         }
                         None => break 'ws,
+                    }
+                }
+                signal = async {
+                    match &mut refill_subscription {
+                        Some(sub) => sub.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if signal.is_err() {
+                        refill_subscription = None;
+                    } else if let Some(sub) = &refill_subscription {
+                        if let Some((lookup_id, sequence)) = state.refill_templates.claim(sub) {
+                            let notice = serde_json::json!({ "type": "refill-template-request", "lookupId": lookup_id, "lookupSequence": sequence });
+                            if session.text(notice.to_string()).await.is_err() {
+                                state.refill_templates.send_failed(sub, lookup_id);
+                                break 'ws;
+                            }
+                        }
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -2865,7 +3002,7 @@ async fn serve_loader_js() -> impl Responder {
 }
 
 // Two 1 MiB UTF-8 template sources expand to ~2.8 MiB in Base64.
-// Bound only these two transports; other Bridge routes retain their limits.
+// Only routes accepting template pairs use this limit.
 const OUTPATIENT_TEMPLATE_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 fn outpatient_template_resource(path: &str) -> actix_web::Resource {
@@ -2878,6 +3015,10 @@ fn configure_outpatient_template_routes(config: &mut web::ServiceConfig) {
     config
         .service(outpatient_template_resource("/api/outpatient/emr/analyze")
             .route(web::post().to(start_outpatient_emr_analysis)))
+        .service(outpatient_template_resource("/api/consultation/refill-template")
+            .route(web::post().to(reply_refill_template)))
+        .service(outpatient_template_resource("/api/consultation/receive")
+            .route(web::post().to(receive_patient)))
         .service(outpatient_template_resource("/api/consultation/start-voice")
             .route(web::post().to(start_voice_consultation)));
 }
@@ -2918,7 +3059,6 @@ pub fn run_server(app_handle: tauri::AppHandle, state: SharedAppState) {
                     .configure(configure_debug_routes)
                     .route("/api/health", web::get().to(health_check))
                     .route("/api/handshake", web::post().to(handshake))
-                    .route("/api/consultation/receive", web::post().to(receive_patient))
                     .route(
                         "/api/consultation/start",
                         web::post().to(start_consultation),
@@ -2971,6 +3111,7 @@ mod tests {
             current_consultation: Mutex::new(Some(debug_complete_patient())),
             last_result: Mutex::new(None),
             event_queue: Mutex::new(VecDeque::new()),
+            refill_templates: Default::default(),
             browser_context: Mutex::new(None),
             result_tx,
         });
@@ -2984,6 +3125,160 @@ mod tests {
             }),
         }).unwrap();
         state
+    }
+
+    #[test]
+    fn receive_patient_validates_the_refill_template_before_replacing_the_encounter() {
+        let state = start_voice_test_state();
+        let mut patient = debug_complete_patient();
+        patient.extra.get_mut("outpatientEmr").unwrap()["requestId"] = "refill-2".into();
+        patient.id_vis = None;
+        let error = prepare_received_patient_context(&state, &patient, false, "receive-trace").unwrap_err();
+        assert_eq!(error.as_response_error().status_code(), 400);
+        assert_eq!(state.event_queue.lock().unwrap().len(), 1);
+        assert_eq!(state.current_consultation.lock().unwrap().as_ref().unwrap()
+            .extra["outpatientEmr"]["requestId"], "request-1");
+
+        patient.id_vis = Some("visit-2".into());
+        prepare_received_patient_context(&state, &patient, false, "receive-trace").unwrap();
+        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert_eq!(state.current_consultation.lock().unwrap().as_ref().unwrap()
+            .extra["outpatientEmr"], patient.extra["outpatientEmr"]);
+
+        patient.extra.remove("outpatientEmr");
+        prepare_received_patient_context(&state, &patient, false, "receive-trace").unwrap();
+        assert!(!state.current_consultation.lock().unwrap().as_ref().unwrap()
+            .extra.contains_key("outpatientEmr"));
+    }
+
+    #[test]
+    fn idle_stop_and_window_exit_do_not_publish_an_unowned_cancellation() {
+        let state = start_voice_test_state();
+        *state.current_consultation.lock().unwrap() = None;
+        clear_consultation_events(&state).unwrap();
+        let mut ws = state.result_tx.subscribe();
+        assert_eq!(stop_current_consultation(&state).unwrap(), None);
+        assert!(!crate::cancel_pending_for_current_reception(&state).unwrap());
+        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert!(matches!(ws.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn stop_is_attributed_only_to_the_reception_it_closed_even_for_same_visit() {
+        let state = start_voice_test_state();
+        let mut patient = debug_complete_patient();
+        patient.extra.remove("outpatientEmr");
+        let first = prepare_received_patient_context(&state, &patient, true, "public-first").unwrap().unwrap();
+        let mut ws = state.result_tx.subscribe();
+        assert_eq!(stop_current_consultation(&state).unwrap(), Some(patient.id_pi.clone()));
+        assert!(ws.try_recv().is_ok());
+        assert!(state.refill_templates.subscribe(first).is_none());
+        let event = state.event_queue.lock().unwrap().back().unwrap().clone();
+        assert_eq!(event.record["stoppedRefillReceptionTraceId"], "public-first");
+        assert!(!serde_json::to_string(&event).unwrap().contains(&first.to_string()));
+        assert!(state.current_consultation.lock().unwrap().is_none());
+
+        let second = prepare_received_patient_context(&state, &patient, true, "public-second").unwrap().unwrap();
+        assert_ne!(first, second);
+        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert_eq!(stop_current_consultation(&state).unwrap(), Some(patient.id_pi.clone()));
+        assert_eq!(state.event_queue.lock().unwrap().back().unwrap().record["stoppedRefillReceptionTraceId"], "public-second");
+
+        prepare_received_patient_context(&state, &patient, false, "unused-trace").unwrap();
+        assert!(crate::cancel_pending_for_current_reception(&state).unwrap());
+        assert!(!crate::cancel_pending_for_current_reception(&state).unwrap());
+        assert_eq!(stop_current_consultation(&state).unwrap(), Some(patient.id_pi));
+        let events = state.event_queue.lock().unwrap();
+        assert_eq!(events.back().unwrap().record.get("stoppedRefillReceptionTraceId"), Some(&serde_json::Value::Null));
+    }
+
+    #[actix_web::test]
+    async fn refill_template_http_reply_validates_the_bound_request_and_keeps_raw_sources() {
+        use actix_web::test;
+        use std::time::Duration;
+        let state = start_voice_test_state();
+        *state.browser_context.lock().unwrap() = Some(serde_json::from_value(serde_json::json!({
+            "extra": { "emrAccessToken": "synthetic-only" }
+        })).unwrap());
+        let mut patient = debug_complete_patient();
+        let original = patient.extra.remove("outpatientEmr").unwrap();
+        assert!(prepare_received_patient_context(&state, &patient, false, "receive-trace").unwrap().is_none());
+        let id = prepare_received_patient_context(&state, &patient, true, "receive-trace").unwrap().unwrap();
+        let app = test::init_service(App::new().app_data(web::Data::new(state.clone())).configure(configure_outpatient_template_routes)).await;
+        let post = |lookup_id: Uuid, template: serde_json::Value| test::TestRequest::post()
+            .uri("/api/consultation/refill-template")
+            .set_json(serde_json::json!({"refillReceptionId": id, "lookupId": lookup_id, "outpatientEmr": template}))
+            .to_request();
+        for (template, valid) in [(original.clone(), true), (serde_json::Value::Null, true), (serde_json::json!({"templateId":"invalid"}), false)] {
+            let request = state.refill_templates.request(id, "patient-1", "visit-1", Duration::from_secs(2), Duration::from_secs(6));
+            let sdk = async {
+                let socket = state.refill_templates.subscribe(id).unwrap();
+                let (lookup, _) = state.refill_templates.claim(&socket).unwrap();
+                let response = test::call_service(&app, post(lookup, template.clone())).await;
+                assert_eq!(response.status().as_u16(), if valid { 200 } else { 400 });
+                if valid {
+                    let response: serde_json::Value = test::read_body_json(response).await;
+                    assert_eq!(response, serde_json::json!({"status":"success"}));
+                }
+                assert_eq!(test::call_service(&app, post(lookup, template.clone())).await.status().as_u16(), 409);
+            };
+            let (result, ()) = tokio::join!(biased; request, sdk);
+            if !valid { assert!(result.is_err()); }
+            else if template.is_null() { assert!(matches!(result, Ok(LookupOutcome::Empty))); }
+            else { assert!(matches!(result, Ok(LookupOutcome::Received(value)) if value == template)); }
+        }
+        assert!(state.event_queue.lock().unwrap().is_empty());
+        prepare_start_voice_context(&state, Some(&patient)).unwrap();
+        assert!(state.refill_templates.subscribe(id).is_some());
+        patient.id_vis = None;
+        assert!(prepare_received_patient_context(&state, &patient, true, "receive-trace").unwrap().is_none());
+    }
+
+    #[actix_web::test]
+    async fn refill_lookup_survives_same_visit_voice_reopens_and_round_discard_only() {
+        use std::time::Duration;
+        let state = start_voice_test_state();
+        let full = debug_complete_patient();
+        let mut reception = full.clone();
+        let template = reception.extra.remove("outpatientEmr").unwrap();
+        let id = prepare_received_patient_context(&state, &reception, true, "first-trace").unwrap().unwrap();
+        let patient_only: PatientInfo = serde_json::from_value(serde_json::json!({"idPi": full.id_pi})).unwrap();
+        for voice in [Some(&full), Some(&full), None, Some(&patient_only)] {
+            prepare_start_voice_context(&state, voice).unwrap();
+            assert!(state.refill_templates.subscribe(id).is_some());
+        }
+        let discard = || ConsultationResult {
+            consultation_id: "visit-1".into(), timestamp: 200, status: None,
+            record: serde_json::json!({"resultType": "cancelled", "requestId": "round-cancelled"}),
+        };
+        let lookup = || state.refill_templates.request(id, "patient-1", "visit-1", Duration::from_secs(1), Duration::from_secs(1));
+        let sub = state.refill_templates.subscribe(id).unwrap();
+        let (released, ()) = tokio::join!(biased; lookup(), async {
+            let (old, seq) = state.refill_templates.claim(&sub).unwrap();
+            assert_eq!(seq, 1);
+            crate::publish_completed_result(&state, discard(), Some(id)).unwrap();
+            assert_eq!(state.refill_templates.reply(id, old, Ok(Some(template.clone()))), ReplyStatus::Stale);
+        });
+        assert!(matches!(released, Ok(LookupOutcome::Inactive)));
+        let event = state.event_queue.lock().unwrap().back().unwrap().clone();
+        assert_eq!(event.record["releasedRefillReceptionTraceId"], "first-trace");
+        assert_eq!(event.record["releasedRefillLookupSequence"], 1);
+        assert!(!event.record.to_string().contains(&id.to_string()));
+        let (next, ()) = tokio::join!(biased; lookup(), async {
+            let (new, seq) = state.refill_templates.claim(&sub).unwrap();
+            assert_eq!(seq, 2);
+            assert_eq!(state.refill_templates.reply(id, new, Ok(Some(template.clone()))), ReplyStatus::Accepted);
+        });
+        assert!(matches!(next, Ok(LookupOutcome::Received(value)) if value == template));
+        let replacement = prepare_received_patient_context(&state, &reception, true, "new-trace").unwrap().unwrap();
+        crate::publish_completed_result(&state, discard(), Some(id)).unwrap();
+        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert!(state.refill_templates.subscribe(id).is_none());
+        assert!(state.refill_templates.subscribe(replacement).is_some());
+        let mut next_visit = full;
+        next_visit.id_vis = Some("different-visit".into());
+        prepare_start_voice_context(&state, Some(&next_visit)).unwrap();
+        assert!(state.refill_templates.subscribe(replacement).is_none());
     }
 
     #[test]
@@ -3029,6 +3324,8 @@ mod tests {
     #[test]
     fn start_voice_invalid_json_cannot_discard_a_supplied_template() {
         assert!(parse_start_voice_patient(b"").unwrap().is_none());
+        assert!(parse_start_voice_patient(b"{ }").unwrap().is_none());
+        assert!(parse_start_voice_patient(br#"{"outpatientEmr":{}}"#).is_err());
         assert!(parse_start_voice_patient(b"{invalid").is_err());
         assert!(parse_start_voice_patient(b"null").is_err());
     }
@@ -3036,6 +3333,12 @@ mod tests {
     #[actix_web::test]
     async fn outpatient_template_transport_accepts_base64_expansion_and_rejects_oversize() {
         let app = actix_web::test::init_service(App::new()
+            .service(outpatient_template_resource("/receive")
+                .route(web::post().to(|patient: web::Json<PatientInfo>| async move {
+                    validate_patient_outpatient_emr_template(Some(&patient))
+                        .map_err(actix_web::error::ErrorBadRequest)?;
+                    Ok::<_, actix_web::Error>(HttpResponse::Ok().finish())
+                })))
             .service(outpatient_template_resource("/voice")
                 .route(web::post().to(|body: web::Bytes| async move {
                     HttpResponse::Ok().body(body.len().to_string())
@@ -3048,11 +3351,12 @@ mod tests {
                 HttpResponse::Ok().finish()
             }))).await;
         let encoded = format!("{}==", "A".repeat(4 * ((1024 * 1024 + 2) / 3) - 2));
-        let body = serde_json::to_string(&serde_json::json!({
-            "templateHtml": format!("data:text/html;charset=utf-8;base64,{encoded}"),
-            "templateDefinition": format!("data:application/json;charset=utf-8;base64,{encoded}"),
-        })).unwrap();
-        for path in ["/voice", "/analyze"] {
+        let mut patient = debug_complete_patient();
+        let template = patient.extra.get_mut("outpatientEmr").unwrap();
+        template["templateHtml"] = format!("data:text/html;charset=utf-8;base64,{encoded}").into();
+        template["templateDefinition"] = format!("data:application/json;charset=utf-8;base64,{encoded}").into();
+        let body = serde_json::to_string(&patient).unwrap();
+        for path in ["/receive", "/voice", "/analyze"] {
             let req = actix_web::test::TestRequest::post().uri(path)
                 .insert_header(("Content-Type", "application/json")).set_payload(body.clone()).to_request();
             assert_eq!(actix_web::test::call_service(&app, req).await.status(), 200);
@@ -3134,7 +3438,7 @@ mod tests {
         }))
         .expect("patient should deserialize");
 
-        let template = validate_voice_outpatient_emr_request(Some(&patient))
+        let template = validate_patient_outpatient_emr_template(Some(&patient))
             .expect("template should validate")
             .expect("template should exist");
 
@@ -3191,15 +3495,15 @@ mod tests {
         .expect("patient should deserialize");
 
         assert_eq!(
-            validate_voice_outpatient_emr_request(Some(&missing_visit)).unwrap_err(),
+            validate_patient_outpatient_emr_template(Some(&missing_visit)).unwrap_err(),
             "动态门诊模板语音问诊必须提供 idVis"
         );
         assert_eq!(
-            validate_voice_outpatient_emr_request(Some(&unknown_field)).unwrap_err(),
+            validate_patient_outpatient_emr_template(Some(&unknown_field)).unwrap_err(),
             "outpatientEmr 必须且只能包含六个文档化字段"
         );
         assert_eq!(
-            validate_voice_outpatient_emr_request(Some(&duplicate_target)).unwrap_err(),
+            validate_patient_outpatient_emr_template(Some(&duplicate_target)).unwrap_err(),
             "outpatientEmr.targetFieldIds 不能包含重复字段 ID"
         );
     }
@@ -3220,7 +3524,7 @@ mod tests {
         }))
         .expect("patient should deserialize");
 
-        let summary = summarize_start_voice_for_his_log(Some(&patient));
+        let summary = summarize_template_patient_for_his_log(Some(&patient));
         let serialized = summary.to_string();
 
         for secret in [

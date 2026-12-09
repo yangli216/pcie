@@ -41,6 +41,7 @@ type BridgeResult = Record<string, unknown>;
 type HttpPost = (path: string, payload: OutpatientRequest) => Promise<BridgeResult>;
 
 interface MedHermesInstance {
+  receivePatient(patientId: string, info: Record<string, unknown>): Promise<BridgeResult>;
   startVoice(patient: Record<string, unknown>): Promise<BridgeResult>;
   analyzeOutpatientEmr(request: OutpatientRequest): Promise<BridgeResult>;
   on(event: string, listener: (payload: unknown) => void): MedHermesInstance;
@@ -61,7 +62,7 @@ interface MedHermesInstance {
 
 type MedHermesConstructor = new (options?: Record<string, unknown>) => MedHermesInstance;
 
-function loadSdk(): MedHermesConstructor {
+function loadSdk(launchUrls?: string[]): MedHermesConstructor {
   const moduleState: { exports: unknown } = { exports: {} };
   const sandbox: Record<string, unknown> = {
     module: moduleState,
@@ -75,6 +76,12 @@ function loadSdk(): MedHermesConstructor {
       error: vi.fn(),
     },
   };
+  if (launchUrls) {
+    sandbox.document = {
+      createElement: () => ({ style: {}, src: '' }),
+      body: { appendChild: (iframe: { src: string }) => launchUrls.push(iframe.src), removeChild: vi.fn() },
+    };
+  }
   sandbox.globalThis = sandbox;
   runInNewContext(sdkSource, sandbox);
   return moduleState.exports as MedHermesConstructor;
@@ -617,21 +624,40 @@ describe('MedHermes outpatient EMR SDK flow', () => {
     expect(destroyedSdk._pendingOutpatientEmrRequests).toHaveLength(0);
   });
 
-  it('uses a parameterless launch URL while retaining clinical data only in HTTP retries', async () => {
-    const MedHermes = loadSdk();
-    const sdk = new MedHermes({ launchRetryMs: 0 });
+  it.each([true, false])('cold-starts reception with the expected URL and retries the full request (template=%s)', async withTemplate => {
     const launchUrls: string[] = [];
+    const MedHermes = loadSdk(launchUrls);
+    const sdk = new MedHermes({ launchRetryMs: 0 });
+    sdk._handshake = vi.fn().mockResolvedValue({ status: 'success' });
+    sdk._ensureInteractionChannel = vi.fn();
+    sdk._resumeEventChannelIfNeeded = vi.fn();
+    const post = vi.fn<HttpPost>().mockRejectedValueOnce(new Error('Failed to fetch')).mockResolvedValue({ status: 'success' });
+    sdk._http.post = post;
+
+    const { visitId, recordContext: _recordContext, ...template } = createRequest({
+      templateHtml: '<section>' + '合成大模板'.repeat(4000) + '</section>',
+    });
+    const info = withTemplate ? { idVis: visitId, outpatientEmr: template } : { idVis: visitId };
+    const payload = { idPi: 'synthetic-patient', ...info };
+    await expect(sdk.receivePatient(payload.idPi, info)).resolves.toEqual({ status: 'success' });
+    expect(post.mock.calls).toEqual([['/consultation/receive', payload], ['/consultation/receive', payload]]);
+    expect(launchUrls).toHaveLength(1);
+    const url = new URL(launchUrls[0]);
+    expect(url.host).toBe(withTemplate ? 'launch' : 'receive-patient');
+    if (withTemplate) expect(url.search).toBe('');
+    else expect(JSON.parse(url.searchParams.get('data')!)).toEqual(payload);
+  });
+
+  it('uses a parameterless launch URL while retaining clinical data only in HTTP retries', async () => {
+    const launchUrls: string[] = [];
+    const MedHermes = loadSdk(launchUrls);
+    const sdk = new MedHermes({ launchRetryMs: 0 });
     const post = vi.fn<HttpPost>()
       .mockRejectedValueOnce(new Error('Failed to fetch'))
       .mockResolvedValue({ status: 'success' });
     sdk._handshake = () => Promise.resolve({ status: 'success' });
     sdk._ensureInteractionChannel = vi.fn();
     sdk._resumeEventChannelIfNeeded = vi.fn();
-    sdk._launcher.launch = (path, params) => {
-      let url = `med-hermes://${path || 'launch'}`;
-      if (params) url += `?data=${encodeURIComponent(JSON.stringify(params))}`;
-      launchUrls.push(url);
-    };
     sdk._http.post = post;
 
     const request = createRequest({

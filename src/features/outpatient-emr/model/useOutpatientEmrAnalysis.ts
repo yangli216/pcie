@@ -58,6 +58,7 @@ export interface OutpatientEmrAnalysisDependencies {
   restoreTemplateFromSnapshot?: typeof restoreOutpatientEmrTemplateFromSnapshot;
   hashTemplate?: typeof hashOutpatientEmrTemplate;
   getPreparedVoiceTemplate?: (request: OutpatientEmrAnalysisRequest) => PreparedOutpatientEmrTemplate | undefined;
+  canRestoreChronicRefillGeneration?: (previous: OutpatientEmrAnalysisRequest, next: OutpatientEmrAnalysisRequest) => boolean;
   isFieldInWriteback?: (field: OutpatientEmrTemplateField, value: string | undefined, source: OutpatientEmrFieldValueSource | undefined) => boolean;
   completeConsultation?: OutpatientEmrCompleteConsultation;
   now?: () => number;
@@ -270,7 +271,10 @@ export function useOutpatientEmrAnalysis(
       const localRequest = { ...nextRequest, ...prepared.source };
       const identityWords = [localRequest.patient?.name, localRequest.patient?.idPi, localRequest.visitId];
       const policy = parsedTemplate.fieldPolicy;
-      const restoredFields = restoredGeneration && isSameOutpatientEmrAnalysisRequestSnapshot(restoredGeneration.request, nextRequest)
+      const restoredFields = restoredGeneration && (
+        isSameOutpatientEmrAnalysisRequestSnapshot(restoredGeneration.request, nextRequest)
+        || dependencies.canRestoreChronicRefillGeneration?.(restoredGeneration.request, nextRequest)
+      )
         && restoredGeneration.templateHash === prepared.templateHash
         && restoredGeneration.snapshotId === parsedTemplate.snapshotId
         && restoredGeneration.policyRevision === policy?.revision && restoredGeneration.ruleSetVersion === policy?.ruleSetVersion

@@ -4,10 +4,13 @@ import type { AppPatient } from '@/types/appState';
 import {
   getPatientContextAgeText,
   getPatientContextAllergyHistory,
+  getPatientContextCurrentMedicationHistory,
   getPatientContextGenderText,
   getPatientContextMenstrualHistory,
   getPatientContextMaritalReproductiveHistory,
   getPatientContextPastMedicalHistory,
+  getPatientContextPersonalHistory,
+  getPatientContextFamilyHistory,
 } from '@/utils/patientContext';
 import {
   loadAvailableMedicineInventoryContext,
@@ -25,6 +28,7 @@ import {
   type ClinicalResultDiagnosis,
   type ClinicalResultInput,
 } from '@features/clinical-result';
+import { buildTemplateSourceRecord } from '@features/clinical-result/outpatientRecord';
 import {
   applyChronicRefillMedicationScope,
   type ChronicRefillCandidate,
@@ -62,6 +66,7 @@ export interface ChronicRefillRecordGenerationOptions {
     'generating-content' | 'finalizing-result'
   >) => void;
   onPartial?: (result: ClinicalResultInput) => void;
+  chronicRefillTemplateRecord?: true;
   sessionId?: string;
   timing?: ChronicRefillTimingSession;
   entrySource?: 'reception-capsule' | 'voice-transcript';
@@ -85,7 +90,6 @@ interface NormalizedChronicRefillDraft {
   factSuggestions: ClinicalRecordFactSuggestion[];
   chiefComplaint: string;
   historyOfPresentIllness: string;
-  pastMedicalHistory: string;
   currentMedicationHistory: string;
   treatmentPlan: string;
   healthEducation: string;
@@ -257,7 +261,6 @@ function buildChronicPastMedicalHistory(patient: AppPatient, candidate: ChronicR
 }
 
 function fallbackDraft(
-  patient: AppPatient,
   candidate: ChronicRefillCandidate,
   availableMedications: string[],
 ): NormalizedChronicRefillDraft {
@@ -270,7 +273,6 @@ function fallbackDraft(
     factSuggestions: [],
     chiefComplaint: `${diagnosisText}复诊配药`,
     historyOfPresentIllness: `患者既往确诊${diagnosisText}。今复诊配药。`,
-    pastMedicalHistory: buildChronicPastMedicalHistory(patient, candidate),
     currentMedicationHistory: historicalMedicationNames.length > 0
       ? historicalMedicationNames.join('、')
       : '历史用药方案待医生核实',
@@ -285,12 +287,11 @@ function fallbackDraft(
 
 function normalizeDraft(
   value: ChronicRefillDraft,
-  patient: AppPatient,
   candidate: ChronicRefillCandidate,
   availableMedications: string[],
   inventoryByRef: ReadonlyMap<string, AvailableMedicineInventoryCatalogItem>,
 ): NormalizedChronicRefillDraft {
-  const fallback = fallbackDraft(patient, candidate, availableMedications);
+  const fallback = fallbackDraft(candidate, availableMedications);
   const chiefComplaint = normalizeGeneratedClinicalRecordNarrative(
     value.chiefComplaint,
     'chiefComplaint',
@@ -347,7 +348,6 @@ function normalizeDraft(
     historyOfPresentIllness: isPatientFactHistory(historyOfPresentIllness, candidate)
       ? historyOfPresentIllness
       : fallback.historyOfPresentIllness,
-    pastMedicalHistory: fallback.pastMedicalHistory,
     currentMedicationHistory: fallback.currentMedicationHistory,
     treatmentPlan: fallback.treatmentPlan,
     healthEducation: normalizeChronicRefillHealthEducation(
@@ -377,37 +377,94 @@ function matchDiagnosis(
   };
 }
 
-function buildChronicRefillClinicalResult(
+function currentVitalSignsText(patient: AppPatient): string {
+  const vitals = patient.currentVitalSigns ?? patient.clinical?.currentVitalSigns;
+  if (!vitals) return '';
+  const values: string[] = [];
+  const labels = [
+    ['temperature', '体温', '℃'], ['pulseRate', '脉搏', '次/分'], ['heartRate', '心率', '次/分'],
+    ['respiratoryRate', '呼吸', '次/分'], ['systolicBloodPressure', '收缩压', 'mmHg'],
+    ['diastolicBloodPressure', '舒张压', 'mmHg'], ['heightCm', '身高', 'cm'],
+    ['weightKg', '体重', 'kg'], ['waistCm', '腰围', 'cm'],
+  ] as const;
+  for (const [key, label, unit] of labels) {
+    if (vitals[key] != null) values.push(`${label}：${vitals[key]}${unit}`);
+  }
+  return values.join('；');
+}
+
+function buildChronicRefillOutpatientRecord(
   patient: AppPatient,
   candidate: ChronicRefillCandidate,
   draft: NormalizedChronicRefillDraft,
-  treatments: ClinicalResultInput['treatments'],
-  generation?: ClinicalResultInput['generation'],
-): ClinicalResultInput {
+  genericPastHistory: string | undefined,
+) {
   const patientGender = getPatientContextGenderText(patient);
   const includeFemaleHistory = isFemaleHistoryEligible({
     gender: patientGender,
     ageText: getPatientContextAgeText(patient),
     ageYears: patient.ageYears ?? patient.demographics?.ageYears,
   });
-  const outpatientRecord = buildOutpatientRecord({
+  const clinical = {
     chiefComplaint: draft.chiefComplaint, historyOfPresentIllness: draft.historyOfPresentIllness,
-    pastMedicalHistory: draft.pastMedicalHistory, precautions: draft.healthEducation,
-    diagnosisNames: candidate.diagnoses, chronicFollowUp: true,
-    patientGender,
-    menstrualHistory: includeFemaleHistory ? getPatientContextMenstrualHistory(patient) : '',
-    maritalReproductiveHistory: includeFemaleHistory ? getPatientContextMaritalReproductiveHistory(patient) : '',
+    precautions: draft.healthEducation,
+    ...(includeFemaleHistory && { menstrualHistory: getPatientContextMenstrualHistory(patient),
+      maritalReproductiveHistory: getPatientContextMaritalReproductiveHistory(patient) }),
+  };
+  if (genericPastHistory !== undefined) return buildOutpatientRecord({
+    ...clinical, pastMedicalHistory: genericPastHistory,
+    diagnosisNames: candidate.diagnoses, chronicFollowUp: true, patientGender,
   });
-  const factSuggestions = completePhysicalExamSuggestions(outpatientRecord, candidate.diagnoses, draft.factSuggestions);
+  const historicalDiagnoses = [...new Set([...(candidate.historicalDiagnoses ?? []), ...candidate.diagnoses])];
+  const allergy = getPatientContextAllergyHistory(patient);
+  const presentHistory = patient.historyOfPresentIllness || patient.clinical?.historyOfPresentIllness;
+  return buildTemplateSourceRecord({
+    ...clinical,
+    historyOfPresentIllness: [...new Set([clinical.historyOfPresentIllness, presentHistory].filter(Boolean))].join('\n'),
+    pastMedicalHistory: [
+      getPatientContextPastMedicalHistory(patient),
+      historicalDiagnoses.length ? `既往确诊${historicalDiagnoses.join('、')}。` : '',
+      allergy ? `过敏史：${allergy}` : '',
+    ].filter(Boolean).join('\n'),
+    personalHistory: getPatientContextPersonalHistory(patient),
+    familyHistory: getPatientContextFamilyHistory(patient),
+    physicalExam: currentVitalSignsText(patient),
+  });
+}
+
+function buildChronicRefillClinicalResult(
+  patient: AppPatient,
+  candidate: ChronicRefillCandidate,
+  draft: NormalizedChronicRefillDraft,
+  treatments: ClinicalResultInput['treatments'],
+  templateBound?: true,
+  generation?: ClinicalResultInput['generation'],
+): ClinicalResultInput {
+  const pendingTemplateRecord = templateBound && generation?.status === 'streaming';
+  const genericPastHistory = templateBound ? undefined : buildChronicPastMedicalHistory(patient, candidate);
+  const outpatientRecord = pendingTemplateRecord ? undefined : buildChronicRefillOutpatientRecord(patient, candidate, draft, genericPastHistory);
+  if (templateBound) {
+    // The refill stream owns the right pane. Template narrative becomes available after that stream finishes.
+    generation = generation
+      ? { ...generation, readySections: generation.readySections.filter(section =>
+        section !== 'record_core' && section !== 'history_context' && section !== 'record_extra' && section !== 'record_suggestions') }
+      : { status: 'complete', readySections: ['diagnoses', 'review_plan', 'recommended_medicines', 'record_core', 'history_context', 'record_extra', 'record_suggestions'] };
+  }
   return {
-    outpatientRecord,
-    factSuggestions,
-    chiefComplaint: draft.chiefComplaint,
-    historyOfPresentIllness: draft.historyOfPresentIllness,
-    pastMedicalHistory: draft.pastMedicalHistory,
-    allergyHistory: getPatientContextAllergyHistory(patient) || '未记录',
-    currentMedicationHistory: draft.currentMedicationHistory,
-    familyHistory: '',
+    ...(templateBound && { chronicRefillTemplateRecord: true }),
+    ...(outpatientRecord && {
+      outpatientRecord,
+      factSuggestions: completePhysicalExamSuggestions(outpatientRecord, candidate.diagnoses, draft.factSuggestions),
+    }),
+    chiefComplaint: pendingTemplateRecord ? '' : draft.chiefComplaint,
+    historyOfPresentIllness: templateBound ? outpatientRecord?.historyOfPresentIllness ?? '' : draft.historyOfPresentIllness,
+    pastMedicalHistory: genericPastHistory ?? outpatientRecord?.pastMedicalHistory ?? '',
+    allergyHistory: pendingTemplateRecord ? '' : getPatientContextAllergyHistory(patient) || (templateBound ? '' : '未记录'),
+    currentMedicationHistory: !templateBound ? draft.currentMedicationHistory : outpatientRecord ? [
+      getPatientContextCurrentMedicationHistory(patient),
+      buildHistoricalMedicationNames(candidate).join('、'),
+    ].filter(Boolean).join('\n') : '',
+    familyHistory: templateBound ? outpatientRecord?.familyHistory ?? '' : '',
     symptoms: [],
     negativeSymptoms: [],
     diagnoses: candidate.diagnoses.map((diagnosis) => matchDiagnosis(diagnosis, candidate)),
@@ -444,12 +501,12 @@ export async function generateChronicRefillRecord(
   ];
   if (!requiresMedicationScope) initialReadySections.push('review_plan');
   let resolvedCandidate = baseCandidate;
-  let draft = fallbackDraft(patient, resolvedCandidate, []);
-  options?.onPartial?.(buildChronicRefillClinicalResult(patient, resolvedCandidate, draft, [], {
+  let draft = fallbackDraft(resolvedCandidate, []);
+  options?.onPartial?.(buildChronicRefillClinicalResult(patient, resolvedCandidate, draft, [], options?.chronicRefillTemplateRecord, {
     status: 'streaming',
     readySections: initialReadySections,
     stage: 'preparing-context',
-    message: '已整理历史病历，正在读取院内药品',
+    message: options?.chronicRefillTemplateRecord ? '正在读取复诊资料与院内药品' : '已整理历史病历，正在读取院内药品',
   }));
 
   const endInventory = timing?.span('inventory_context_loading');
@@ -479,12 +536,12 @@ export async function generateChronicRefillRecord(
     .map((item) => item.name);
   endInitialTreatments?.(availableMedicationNames.length);
 
-  draft = fallbackDraft(patient, resolvedCandidate, availableMedicationNames);
+  draft = fallbackDraft(resolvedCandidate, availableMedicationNames);
   options?.onProgress?.('generating-content');
-  options?.onPartial?.(buildChronicRefillClinicalResult(patient, resolvedCandidate, draft, [], {
+  options?.onPartial?.(buildChronicRefillClinicalResult(patient, resolvedCandidate, draft, [], options?.chronicRefillTemplateRecord, {
     status: 'streaming',
     readySections: initialReadySections,
-    message: '病历基础内容已就绪，正在生成复诊核查与用药方案',
+    message: options?.chronicRefillTemplateRecord ? '正在生成复诊核查与用药方案' : '病历基础内容已就绪，正在生成复诊核查与用药方案',
   }));
 
   const endPromptContextBuild = timing?.span('prompt_context_build');
@@ -543,7 +600,6 @@ export async function generateChronicRefillRecord(
     const resolvedAvailableMedicationNames = getResolvedAvailableMedicationNames();
     draft = normalizeDraft(
       streamAccumulator.draft,
-      patient,
       resolvedCandidate,
       resolvedAvailableMedicationNames,
       inventoryPromptContext.byRef,
@@ -569,12 +625,13 @@ export async function generateChronicRefillRecord(
       resolvedCandidate,
       draft,
       partialTreatments,
+      options?.chronicRefillTemplateRecord,
       {
         status: 'streaming',
         readySections,
         message: receivedRecommendedMedicines
           ? '用药候选已就绪，正在完成结果校验'
-          : '病历内容正在逐步生成',
+          : options?.chronicRefillTemplateRecord ? '正在整理复诊核查与用药方案' : '病历内容正在逐步生成',
       },
     ));
   };
@@ -705,7 +762,6 @@ export async function generateChronicRefillRecord(
       }
       draft = normalizeDraft(
         parsedDraft,
-        patient,
         resolvedCandidate,
         getResolvedAvailableMedicationNames(),
         inventoryPromptContext.byRef,
@@ -714,7 +770,6 @@ export async function generateChronicRefillRecord(
     } else {
       draft = normalizeDraft(
         streamAccumulator.draft,
-        patient,
         resolvedCandidate,
         getResolvedAvailableMedicationNames(),
         inventoryPromptContext.byRef,
@@ -728,7 +783,6 @@ export async function generateChronicRefillRecord(
     console.warn('[ChronicRefill] Streaming draft stopped, retaining available partial result', error);
     draft = normalizeDraft(
       streamAccumulator.draft,
-      patient,
       resolvedCandidate,
       getResolvedAvailableMedicationNames(),
       inventoryPromptContext.byRef,
@@ -749,5 +803,5 @@ export async function generateChronicRefillRecord(
   endFinalTreatments?.(treatments.length);
   timing?.mark('historical_medications_final', resolvedCandidate.medications.length);
 
-  return buildChronicRefillClinicalResult(patient, resolvedCandidate, draft, treatments);
+  return buildChronicRefillClinicalResult(patient, resolvedCandidate, draft, treatments, options?.chronicRefillTemplateRecord);
 }

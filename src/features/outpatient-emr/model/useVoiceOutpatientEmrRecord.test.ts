@@ -81,6 +81,7 @@ function setup(
   overrides: OutpatientEmrAnalysisDependencies = {},
   input: {
     recordContext?: OutpatientEmrRecordContext | null;
+    chronicRefillRound?: string;
     context?: VoiceOutpatientEmrStartContext;
     patientId?: string;
     initialDraft?: VoiceOutpatientEmrInitialDraft;
@@ -96,6 +97,7 @@ function setup(
     recordContext: ref<OutpatientEmrRecordContext | null>(input.recordContext === undefined
       ? { recordText: '咳嗽三天。' } : input.recordContext),
     enabled: ref(true),
+    chronicRefillRound: ref(input.chronicRefillRound),
     awaitingFeedback: ref(false),
     initialDraft: ref(input.initialDraft),
     awaitInitialDraft: ref(input.awaitInitialDraft ?? false),
@@ -146,6 +148,54 @@ function savedTemplate(snapshotId = 'SYN-SNAPSHOT', revision = 0) {
 }
 
 describe('useVoiceOutpatientEmrRecord', () => {
+  it('reopens the mapped chronic draft only in its own round, including doctor edits', async () => {
+    const first = setup({}, { chronicRefillRound: 'first' });
+    await vi.waitFor(() => expect(first.controller.analysisStatus.value).toBe('ready'));
+    first.controller.updateChapterText('chief', '医生确认的本轮主诉。');
+    first.options.recordContext.value = { recordText: '医生确认的本轮主诉。' };
+    expect(first.analyzeFields).toHaveBeenCalledTimes(1);
+    first.scope.stop();
+
+    const reopened = setup({}, {
+      chronicRefillRound: 'first',
+      recordContext: { recordText: '医生确认的本轮主诉。', structuredFacts: { diagnoses: [] } },
+    });
+    await vi.waitFor(() => expect(reopened.controller.fieldValues.value.chiefComplaint).toBe('医生确认的本轮主诉。'));
+    expect(reopened.analyzeFields).not.toHaveBeenCalled();
+    reopened.options.chronicRefillRound.value = 'second';
+    await vi.waitFor(() => expect(reopened.controller.analysisStatus.value).toBe('ready'));
+    expect(reopened.analyzeFields).toHaveBeenCalledTimes(1);
+    expect(reopened.controller.fieldValues.value.chiefComplaint).toBe('咳嗽三天。');
+  });
+
+  it('uses the latest clinical facts when changed field rules invalidate a remounted chronic generation', async () => {
+    const resolveTemplateSnapshot = vi.fn().mockResolvedValue(savedTemplate('SYN-SNAPSHOT', 1));
+    const first = setup({ resolveTemplateSnapshot }, { chronicRefillRound: 'same' });
+    await vi.waitFor(() => expect(first.controller.analysisStatus.value).toBe('ready'));
+    first.controller.updateFieldValue('familyHistory', '医生已核实的家族史');
+    first.scope.stop();
+    resolveTemplateSnapshot.mockResolvedValue(savedTemplate('SYN-SNAPSHOT', 2));
+    const latest = { recordText: '恢复前已修改的本次临床事实' };
+    const analyzeFields = vi.fn().mockResolvedValue({ chiefComplaint: '新规则匹配', familyHistory: '' });
+    const reopened = setup({ resolveTemplateSnapshot, analyzeFields }, { chronicRefillRound: 'same', recordContext: latest });
+    await vi.waitFor(() => expect(reopened.controller.analysisStatus.value).toBe('ready'));
+    expect(analyzeFields).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      request: expect.objectContaining({ recordContext: expect.objectContaining(latest) }),
+    }));
+    expect(reopened.controller.fieldValues.value).toEqual({ chiefComplaint: '新规则匹配', familyHistory: '医生已核实的家族史' });
+  });
+
+  it('keeps a mapped chronic draft when all live clinical selections are cleared', async () => {
+    const ctx = setup({}, { chronicRefillRound: 'only' });
+    await vi.waitFor(() => expect(ctx.controller.analysisStatus.value).toBe('ready'));
+    ctx.controller.updateChapterText('chief', '医生当前的章节');
+    ctx.options.recordContext.value = null;
+    expect(ctx.controller.analysisStatus.value).toBe('ready');
+    expect(ctx.controller.canSubmit.value).toBe(true);
+    expect(ctx.controller.fieldValues.value.chiefComplaint).toBe('医生当前的章节');
+    expect(ctx.analyzeFields).toHaveBeenCalledOnce();
+  });
+
   it('reuses the saved field instruction for a single chapter edit and preserves out-of-chapter HIS evidence', async () => {
     const { templateHtml, templateDefinition, templateId, templateName } = policyWire.request;
     const targetFieldIds = ['symptom', 'duration', 'manualRemark'];

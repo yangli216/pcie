@@ -59,10 +59,13 @@ function createController() {
   const currentPatient = ref<AppPatient | null>(null);
   const receptionSession = useReceptionSessionController(currentPatient);
   const showToast = vi.fn();
+  const discardTemplate = vi.fn();
+  const receiveTemplate = vi.fn(() => discardTemplate);
   const controller = useReceptionController({
     currentPatient,
     receptionSession,
     showToast,
+    receiveOutpatientEmrTemplate: receiveTemplate,
     workMode: {
       openReceptionCapsule: vi.fn().mockResolvedValue(undefined),
       resizeReceptionCapsule: vi.fn().mockResolvedValue(undefined),
@@ -71,7 +74,7 @@ function createController() {
     clearVoiceConsultationCache: vi.fn(),
     clearMinimizedConsultationSessions: vi.fn(),
   });
-  return { controller, currentPatient, showToast };
+  return { controller, currentPatient, showToast, receiveTemplate, discardTemplate };
 }
 
 describe('useReceptionController exam/lab catalog lifecycle', () => {
@@ -105,5 +108,37 @@ describe('useReceptionController exam/lab catalog lifecycle', () => {
       'error',
       5000,
     );
+  });
+
+  it('binds only the explicit reception and keeps template transport fields out of patient context', async () => {
+    const { controller, currentPatient, receiveTemplate } = createController();
+    const payload = {
+      idPi: 'PATIENT-1', idVis: 'VISIT-1', syntheticClinicalNote: '合成临床资料',
+      refillReceptionId: 'SYN-RECEPTION',
+      outpatientEmr: { requestId: 'SYN-TEMPLATE' },
+    };
+    const pending = controller.executeReceptionFlow(payload);
+    expect(receiveTemplate).toHaveBeenCalledExactlyOnceWith(payload.idPi, payload);
+    await expect(pending).resolves.toBe(true);
+    expect(currentPatient.value?.raw?.syntheticClinicalNote).toBe('合成临床资料');
+    expect(currentPatient.value?.raw).not.toHaveProperty('outpatientEmr');
+    expect(currentPatient.value?.raw).not.toHaveProperty('refillReceptionId');
+
+    const automatic = createController();
+    await automatic.controller.ensureReceptionContext(payload);
+    expect(automatic.receiveTemplate).not.toHaveBeenCalled();
+  });
+
+  it('rolls back a cancelled reception and leaves a concurrent different visit outside its binding', async () => {
+    let finishCatalog!: () => void;
+    mocks.beginAvailableExamLabReception.mockImplementationOnce(() => new Promise<void>(resolve => { finishCatalog = resolve; }));
+    const { controller, receiveTemplate, discardTemplate } = createController();
+    const pending = controller.executeReceptionFlow({ idPi: 'PATIENT-1', idVis: 'VISIT-1' });
+    await expect(controller.executeReceptionFlow({ idPi: 'PATIENT-1', idVis: 'VISIT-2' })).resolves.toBe(false);
+    expect(receiveTemplate).toHaveBeenCalledOnce();
+    controller.invalidateReceptionFlow();
+    finishCatalog();
+    await expect(pending).resolves.toBe(false);
+    expect(discardTemplate).toHaveBeenCalledOnce();
   });
 });

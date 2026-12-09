@@ -13,6 +13,7 @@ import Toast from "@shared/ui/Toast.vue";
 import { RiskAlertPanel } from "@features/reception-risk";
 import {
   ReceptionCapsule,
+  useChronicRefillSuspension,
   useReceptionSessionController,
 } from "@features/reception";
 import { VoiceCapsule, clearVoiceConsultationCache } from "@features/voice-consultation";
@@ -314,7 +315,7 @@ const windowTransition = useWindowTransitionCoordinator({
 const getCurrentReceptionWindowSize = () => getWindowSizeForView('reception-capsule', {
   expanded: !isRiskAnalyzing.value && riskItems.value.length > 0,
   riskCount: riskItems.value.length,
-  hasChronicRefill: Boolean(chronicRefillCandidate.value),
+  hasChronicRefill: hasCapsuleRefill.value,
   chronicScopeSelecting: chronicRefillScopeSelecting.value,
   hasFollowUp: Boolean(outpatientFollowUpContext.value),
   hasReportInterpretation: reportInterpretationVisits.value.length > 0,
@@ -331,6 +332,7 @@ const workMode = useWorkMode({
   isHovered,
   currentPatient,
   getReceptionWindowSize: getCurrentReceptionWindowSize,
+  hasSuspendedConsultation: () => canResumeChronicRefill.value,
 });
 
 // 解构工作模式 API
@@ -399,6 +401,8 @@ let routeVoiceTranscriptScenario: ((transcript: string) => Promise<boolean>) | n
 const voiceConsultation = useVoiceConsultation({
   currentPatient,
   voiceOutpatientEmrContext: voiceOutpatientEmrWorkflow.startContext,
+  outpatientTemplateMode: voiceOutpatientEmrWorkflow.templateMode,
+  discardOutpatientTemplateRound: voiceOutpatientEmrWorkflow.discardRound,
   patientMemoryBrief,
   showToast,
   openVoiceConsultation,
@@ -429,21 +433,38 @@ const {
   cancelVoiceResult: cancelVoiceResultRaw,
 } = voiceConsultation;
 
+const chronicRefillSuspension = useChronicRefillSuspension(
+  currentPatient,
+  () => intentResult.value?.channel === 'chronic-refill' ? consultationRoundId.value : null,
+  openVoiceConsultation,
+);
+const canResumeChronicRefill = chronicRefillSuspension.canResume;
+const hasCapsuleRefill = computed(() => canResumeChronicRefill.value || Boolean(chronicRefillCandidate.value));
+
 // 最小化会话管理：记录从症状问诊 / 语音问诊收起到小球的现场，
 // 用于通过悬浮球按钮 / 双击小球恢复。跨自然日自动失效。
 const minimizedSessions = useMinimizedSessions();
 
 // 语音问诊结束（取消）时一并清除最小化会话标记
 async function cancelVoiceResult(): Promise<void> {
-  voiceOutpatientEmrWorkflow.clear();
-  await cancelVoiceResultRaw();
+  eventListeners.cancelPendingChronicRefill();
   minimizedSessions.clear('voice');
+  await cancelVoiceResultRaw();
+}
+
+async function returnToReceptionFromUnboundResult(): Promise<void> {
+  resetVoiceSessionState();
+  minimizedSessions.clear('voice');
+  await openReceptionCapsule(getCurrentReceptionWindowSize());
 }
 
 async function abandonVoiceCapture(): Promise<void> {
-  voiceOutpatientEmrWorkflow.clear();
-  await abandonVoiceCaptureRaw();
+  eventListeners.cancelPendingChronicRefill();
   minimizedSessions.clear('voice');
+  const patientAtDiscard = currentPatient.value;
+  const viewAtDiscard = currentView.value;
+  await abandonVoiceCaptureRaw();
+  if (currentPatient.value !== patientAtDiscard || currentView.value !== viewAtDiscard) return;
   if (!currentPatient.value) {
     await exitWork('cancelled');
     return;
@@ -480,7 +501,7 @@ const hasResumableConsultation = computed(() => {
 
 const resumableConsultationIcon = computed(() => {
   const latest = minimizedSessions.latestType.value;
-  if (latest === 'voice') return 'lucide:mic';
+  if (latest === 'voice') return canResumeChronicRefill.value ? 'mdi:pill' : 'lucide:mic';
   if (latest === 'inpatient-emr') return 'lucide:file-pen';
   if (latest === 'symptom') return 'lucide:stethoscope';
   return 'lucide:user';
@@ -492,7 +513,7 @@ const resumableConsultationTitle = computed(() => {
   }
   const latest = minimizedSessions.latestType.value;
   if (latest === 'inpatient-emr') return '恢复住院病历生成';
-  if (latest === 'voice') return '恢复语音问诊';
+  if (latest === 'voice') return canResumeChronicRefill.value ? '恢复复诊配药' : '恢复语音问诊';
   if (latest === 'symptom') return '恢复问诊界面';
   return '恢复患者接诊信息';
 });
@@ -529,7 +550,10 @@ async function handleUserCollapse(): Promise<void> {
     await handleCollapse();
     return;
   } else if (currentView.value === 'voice-consultation' && currentPatient.value) {
-    minimizedSessions.record('voice', currentPatient.value);
+    chronicRefillSuspension.suspend();
+    if (intentResult.value?.channel !== 'chronic-refill' || canResumeChronicRefill.value) {
+      minimizedSessions.record('voice', currentPatient.value);
+    }
   } else if (currentView.value === 'inpatient-emr' && inpatientEmrRequest.value) {
     recordInpatientEmrMinimizedSession();
   } else if (
@@ -549,6 +573,13 @@ async function handleUserCollapse(): Promise<void> {
     return;
   }
   await handleCollapse();
+}
+
+async function handleResultClose(completedRefillRound?: string): Promise<void> {
+  if (!completedRefillRound) return handleUserCollapse();
+  if (!chronicRefillSuspension.complete(completedRefillRound)) return;
+  minimizedSessions.clear('voice');
+  if (isWorking.value && currentView.value === 'voice-consultation') await handleCollapse();
 }
 
 /**
@@ -661,7 +692,8 @@ const handleBlur = () => { isFocused.value = false; };
 // 关闭风险提示界面
 const closeRiskAlert = async () => {
   chronicRefillScopeSelecting.value = false;
-  await exitWork();
+  if (currentView.value === 'reception-capsule') await handleCollapse();
+  else await exitWork();
 };
 
 const handleRiskExpand = async (expanded: boolean) => {
@@ -669,7 +701,7 @@ const handleRiskExpand = async (expanded: boolean) => {
   const targetSize = getWindowSizeForView('reception-capsule', {
     expanded,
     riskCount: riskItems.value.length,
-    hasChronicRefill: Boolean(chronicRefillCandidate.value),
+    hasChronicRefill: hasCapsuleRefill.value,
     chronicScopeSelecting: chronicRefillScopeSelecting.value,
     hasFollowUp: Boolean(outpatientFollowUpContext.value),
     hasReportInterpretation: reportInterpretationVisits.value.length > 0,
@@ -724,6 +756,15 @@ const eventListeners = useEventListeners({
   queueConsultationAssistTrigger,
   hasActiveVoiceResult: () => intentResult.value !== null || isProcessingVoice.value,
   prepareVoiceOutpatientEmr: voiceOutpatientEmrWorkflow.prepareFromStartVoice,
+  receiveOutpatientEmrTemplate: (patientId, payload) => {
+    if (intentResult.value?.channel === 'chronic-refill') {
+      resetVoiceSessionState();
+      minimizedSessions.clear('voice');
+    }
+    return voiceOutpatientEmrWorkflow.receiveTemplate(patientId, payload);
+  },
+  bindChronicRefillTemplate: voiceOutpatientEmrWorkflow.prepareChronicRefillTemplate,
+  rememberVoiceForChronicRefill: voiceOutpatientEmrWorkflow.rememberVoiceForChronicRefill,
   refreshVoiceOutpatientEmr: voiceOutpatientEmrWorkflow.refreshTemplate,
   clearVoiceOutpatientEmr: voiceOutpatientEmrWorkflow.clear,
   getVoiceOutpatientEmrRequestId: () => (
@@ -1082,6 +1123,7 @@ const handleExitApp = async (e: MouseEvent) => {
             :analyzing="isRiskAnalyzing"
             :chronic-refill-candidate="chronicRefillCandidate"
             :chronic-refill-generating="chronicRefillGenerating"
+            :can-resume-chronic-refill="canResumeChronicRefill"
             :chronic-scope-selecting="chronicRefillScopeSelecting"
             :outpatient-follow-up-context="outpatientFollowUpContext"
             :report-interpretation-visits="reportInterpretationVisits"
@@ -1092,6 +1134,7 @@ const handleExitApp = async (e: MouseEvent) => {
             @toggle-expand="handleRiskExpand"
             @chronic-scope-selecting="handleChronicRefillScopeSelecting"
             @confirm-chronic-refill="eventListeners.confirmChronicRefill"
+            @resume-chronic-refill="chronicRefillSuspension.resume"
             @confirm-report-assistant="eventListeners.confirmReportAssistant"
             @open-patient-memory="openPatientMemory"
           />
@@ -1106,17 +1149,22 @@ const handleExitApp = async (e: MouseEvent) => {
           <HisIntegrationLogPanel v-if="currentView === 'his-log'" />
           <MedicalCatalogCachePanel v-if="currentView === 'medical-cache'" />
           <ConsultationResultPage
-            v-if="currentView === 'voice-consultation'"
+            v-if="currentView === 'voice-consultation' || canResumeChronicRefill"
+            :key="intentResult?.channel === 'chronic-refill' ? consultationRoundId ?? 'chronic-refill' : 'voice'"
+            :suspended="canResumeChronicRefill && (!isWorking || currentView !== 'voice-consultation')"
             :initialPatientData="currentPatient ?? undefined"
             :intentResult="intentResult"
             :intentSource="intentSource"
             :consultationRoundId="consultationRoundId"
             :processing="isProcessingVoice"
             :channel="intentResult?.channel"
-            :voice-outpatient-emr-context="voiceOutpatientEmrWorkflow.startContext.value"
-            @close="handleUserCollapse"
+            :outpatient-template-mode="voiceOutpatientEmrWorkflow.templateMode.value"
+            :voice-outpatient-emr-context="intentResult?.channel === 'chronic-refill'
+              ? voiceOutpatientEmrWorkflow.chronicRefillContext.value : voiceOutpatientEmrWorkflow.startContext.value"
+            @close="handleResultClose"
             @cancel="cancelVoiceResult"
             @retry-generation="retryVoiceGeneration"
+            @return-to-reception="returnToReceptionFromUnboundResult"
           />
           <TreatmentPlanPage
             v-if="currentView === 'treatment-plan'"

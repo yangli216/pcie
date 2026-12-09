@@ -35,6 +35,7 @@ export interface CompletedOutpatientEmrGeneration {
 export const voiceOutpatientEmrDraftCache: {
   draft: {
     request: OutpatientEmrAnalysisRequest;
+    chronicRefillRound?: string;
     values: Record<string, string>;
     fields: OutpatientEmrTemplateField[];
     reviewedSections: ReviewedVoiceSections;

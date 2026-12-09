@@ -94,6 +94,7 @@ export interface ReceptionControllerOptions {
     resizeReceptionCapsule: (size: { width: number; height: number }) => Promise<void>;
   };
   resetVoiceSessionState: () => void;
+  receiveOutpatientEmrTemplate?: (patientId: string, payload: StartConsultationPayload) => (() => void) | undefined;
   clearVoiceConsultationCache: (patient?: AppPatient | null) => void;
   clearMinimizedConsultationSessions: () => void;
   fetchFollowUpContext?: (patient: AppPatient | null) => Promise<HisOutpatientFollowUpContext | null>;
@@ -289,6 +290,7 @@ export function useReceptionController(options: ReceptionControllerOptions) {
 
   let activeReceptionPromise: Promise<boolean> | null = null;
   let activeReceptionPatientId: string | null = null;
+  let activeReceptionVisitId = '';
   const receptionFlowGuard = createReceptionFlowGuard();
 
   function beginReceptionFlow(): number {
@@ -306,6 +308,7 @@ export function useReceptionController(options: ReceptionControllerOptions) {
     receptionSession.reset();
     activeReceptionPromise = null;
     activeReceptionPatientId = null;
+    activeReceptionVisitId = '';
     medicalDataService.clearAvailableExamLabItems();
   }
 
@@ -492,31 +495,38 @@ export function useReceptionController(options: ReceptionControllerOptions) {
   }
 
   async function executeReceptionFlow(payload: StartConsultationPayload, quietMode = false): Promise<boolean> {
-    const patientId = getPatientContextId(buildReceptionPatientDraft(payload as Record<string, unknown> | null | undefined));
+    const { outpatientEmr: _template, refillReceptionId: _refillReceptionId, ...patientPayload } = payload;
+    const draft = buildReceptionPatientDraft(patientPayload);
+    const patientId = getPatientContextId(draft);
+    const visitId = getPatientContextVisitId(draft);
     if (!patientId) {
       showToast('接诊失败：未提供患者ID', 'error');
       return false;
     }
 
+    if (activeReceptionPromise && (activeReceptionPatientId !== patientId
+      || (visitId && activeReceptionVisitId && visitId !== activeReceptionVisitId))) {
+      showToast('系统正在处理其他接诊，请稍候再试', 'error');
+      return false;
+    }
+    // Only explicit receive events replace the capsule's template. A startVoice auto-reception has its own binding.
+    const discardTemplate = quietMode ? undefined : options.receiveOutpatientEmrTemplate?.(patientId, payload);
     if (activeReceptionPromise) {
-      if (activeReceptionPatientId === patientId) {
-        console.log('[ReceptionController] Waiting for existing reception flow for patient:', patientId);
-        return activeReceptionPromise;
-      } else {
-        showToast('系统正在接诊其他患者，请稍候再试', 'error');
-        return false;
-      }
+      const ok = await activeReceptionPromise;
+      if (!ok) discardTemplate?.();
+      return ok;
     }
 
     const flowVersion = beginReceptionFlow();
     activeReceptionPatientId = patientId;
+    activeReceptionVisitId = visitId;
 
     const receptionPromise = (async () => {
       trackApiCall('his_receive_patient', true, undefined, { patientId, auto: quietMode });
       try {
         const [nextPatient] = await Promise.all([
-          hydratePatientContextFromHis(currentPatient.value, payload, quietMode ? 'reception-auto' : 'receive-patient'),
-          prepareAvailableExamLabCatalog(flowVersion, payload),
+          hydratePatientContextFromHis(currentPatient.value, patientPayload, quietMode ? 'reception-auto' : 'receive-patient'),
+          prepareAvailableExamLabCatalog(flowVersion, patientPayload),
         ]);
         if (!isReceptionFlowCurrent(flowVersion)) {
           console.info('[ReceptionController] Ignore stale reception result after flow invalidation:', patientId);
@@ -587,11 +597,14 @@ export function useReceptionController(options: ReceptionControllerOptions) {
     activeReceptionPromise = receptionPromise;
 
     try {
-      return await receptionPromise;
+      const ok = await receptionPromise;
+      if (!ok) discardTemplate?.();
+      return ok;
     } finally {
       if (activeReceptionPromise === receptionPromise) {
         activeReceptionPromise = null;
         activeReceptionPatientId = null;
+        activeReceptionVisitId = '';
       }
     }
   }

@@ -392,6 +392,22 @@ export function buildDiagnosisScopedPrecautions(
   return buildPrecautions(scopedInput, detectOutpatientRecordScenario(scopedInput));
 }
 
+/** A bound HIS template supplies its own wording and defaults; carry only the supplied clinical text. */
+export function buildTemplateSourceRecord(input: Partial<OutpatientRecord>): OutpatientRecord {
+  return {
+    schemaVersion: OUTPATIENT_RECORD_SCHEMA_VERSION,
+    chiefComplaint: input.chiefComplaint ?? '',
+    historyOfPresentIllness: input.historyOfPresentIllness ?? '',
+    pastMedicalHistory: input.pastMedicalHistory ?? '',
+    personalHistory: input.personalHistory ?? '',
+    familyHistory: input.familyHistory ?? '',
+    physicalExam: input.physicalExam ?? '',
+    precautions: input.precautions ?? '',
+    ...(input.menstrualHistory !== undefined && { menstrualHistory: input.menstrualHistory }),
+    ...(input.maritalReproductiveHistory !== undefined && { maritalReproductiveHistory: input.maritalReproductiveHistory }),
+  };
+}
+
 export function buildOutpatientRecord(input: BuildOutpatientRecordInput): OutpatientRecord {
   const scenario = detectOutpatientRecordScenario(input);
   const chiefComplaint = normalizeFreeText(input.chiefComplaint);

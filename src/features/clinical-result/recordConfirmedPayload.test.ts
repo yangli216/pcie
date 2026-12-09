@@ -2,10 +2,25 @@ import { describe, expect, it } from 'vitest';
 import type { Diagnosis, TreatmentRecommendation } from '@/types/consultation';
 import {
   buildOrderListItem,
+  buildRecordConfirmedPayload,
   getOrderServiceCode,
   getStandardDiagnosisId,
   type OrderItemResolvers,
 } from './recordConfirmedPayload';
+
+it('derives chronic HIS compatibility values only from the supplied template text', () => {
+  const payload = buildRecordConfirmedPayload({
+    consultationId: 'synthetic-refill', useTemplateSourceRecord: true,
+    chiefComplaint: '', historyOfPresentIllness: '', pastMedicalHistory: '既往确诊高血压。',
+    outpatientRecord: { pastMedicalHistory: '既往确诊高血压。', physicalExam: '体温37.1℃。' },
+    writebackScope: { recordFields: ['pastMedicalHistory', 'physicalExam'], includeDiagnosis: false, orderTypes: [] },
+    diagList: [], orderList: [],
+  });
+  expect(payload.outpatientRecord).toMatchObject({ pastMedicalHistory: '既往确诊高血压。', physicalExam: '体温37.1℃。' });
+  expect(payload.emrFieldValues).not.toHaveProperty('结核史标志');
+  expect(payload.emrFieldValues).not.toHaveProperty('平素');
+  expect(payload).not.toHaveProperty('recordTemplateChanges');
+});
 
 const resolvers: OrderItemResolvers = {
   getServiceCode: (item) => item.matchedItem?.sdSrv || '',

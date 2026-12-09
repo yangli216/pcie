@@ -7,6 +7,7 @@ import type {
 
 export interface BeginGeneratedClinicalResultInput {
   channel: ClinicalResultChannel;
+  chronicRefillTemplateRecord?: true;
   message: string;
   stage?: ClinicalResultGenerationStage;
 }
@@ -28,6 +29,7 @@ export interface GeneratedClinicalResultSessionOptions {
 
 function createGeneratedPlaceholder(input: BeginGeneratedClinicalResultInput): ClinicalResultInput {
   return {
+    ...(input.chronicRefillTemplateRecord && { chronicRefillTemplateRecord: true }),
     chiefComplaint: '',
     historyOfPresentIllness: '',
     pastMedicalHistory: '',

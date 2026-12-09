@@ -196,7 +196,7 @@ function buildOrderFacts(value: unknown): Array<Record<string, string | number>>
 }
 
 export function buildVoiceOutpatientEmrRecordContext(
-  payload: OutpatientEmrPreparedWritebackPayload,
+  payload: Partial<OutpatientEmrPreparedWritebackPayload>,
   selection?: { diagnoses: Record<string, unknown>[]; orders: Record<string, unknown>[] },
 ): OutpatientEmrRecordContext {
   const sourceRecord: Record<string, unknown> = isRecord(payload.outpatientRecord)

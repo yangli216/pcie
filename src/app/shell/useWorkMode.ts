@@ -51,6 +51,7 @@ export interface WorkModeOptions {
   isHovered: Ref<boolean>;
   /** 当前患者信息 */
   currentPatient: Ref<AppPatient | null>;
+  hasSuspendedConsultation?: () => boolean;
   /** 返回接待胶囊时当前应使用的窗口尺寸 */
   getReceptionWindowSize?: () => WindowSize;
 }
@@ -314,9 +315,11 @@ export function useWorkMode(options: WorkModeOptions) {
    * @param sessionStatus - 会话结束状态
    */
   const performExitWork = async (
-    sessionStatus: 'completed' | 'cancelled' | 'error' = 'completed'
+    sessionStatus: 'completed' | 'cancelled' | 'error',
+    source: 'ui' | 'his-stop' | 'capsule-collapse',
   ): Promise<void> => {
     const hadActiveWork = isWorking.value || transitioning.value || isMoving.value;
+    const keepPendingConsultation = source !== 'ui' || options.hasSuspendedConsultation?.();
     if (hadActiveWork) {
       trackClick('exit_work_mode', { view: currentView.value, sessionStatus });
     }
@@ -328,8 +331,10 @@ export function useWorkMode(options: WorkModeOptions) {
 
       if (hadActiveWork) {
         // 取消与反馈属于非视觉副作用，不再阻塞窗口收口。
-        void invoke('cancel_consultation_if_pending')
-          .catch((error) => console.warn('[WorkMode] cancel_consultation_if_pending failed:', error));
+        if (!keepPendingConsultation) {
+          void invoke('cancel_consultation_if_pending')
+            .catch((error) => console.warn('[WorkMode] cancel_consultation_if_pending failed:', error));
+        }
         void feedbackService.endSession(undefined, sessionStatus)
           .then(() => console.log('[WorkMode] Session ended successfully'))
           .catch((error) => console.error('[WorkMode] Failed to end session:', error));
@@ -359,11 +364,12 @@ export function useWorkMode(options: WorkModeOptions) {
   };
 
   const exitWork = (
-    sessionStatus: 'completed' | 'cancelled' | 'error' = 'completed'
+    sessionStatus: 'completed' | 'cancelled' | 'error' = 'completed',
+    source: 'ui' | 'his-stop' | 'capsule-collapse' = 'ui',
   ): Promise<void> => {
     if (activeExitPromise) return activeExitPromise;
 
-    activeExitPromise = performExitWork(sessionStatus).finally(() => {
+    activeExitPromise = performExitWork(sessionStatus, source).finally(() => {
       activeExitPromise = null;
     });
     return activeExitPromise;
@@ -402,7 +408,7 @@ export function useWorkMode(options: WorkModeOptions) {
       return;
     }
 
-    await exitWork();
+    await exitWork('completed', currentView.value === 'reception-capsule' && currentPatient.value ? 'capsule-collapse' : 'ui');
   };
 
   // ========== 导出 ==========

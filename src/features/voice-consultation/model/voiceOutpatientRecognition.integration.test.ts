@@ -218,6 +218,8 @@ describe('first-pass voice recognition with a bound outpatient template', () => 
     expect(chatFast).not.toHaveBeenCalled();
     expect(chat).not.toHaveBeenCalled();
     expect(result?.outpatientRecord?.historyOfPresentIllness).toContain('夜间加重');
+    expect(result?.outpatientRecord?.physicalExam).toBe('咽红');
+    expect(progress.every(frame => !frame.result.outpatientRecord?.physicalExam.includes('{体温}'))).toBe(true);
     expect(result?.factSuggestions).toEqual(expect.arrayContaining([expect.objectContaining({ field: 'historyOfPresentIllness' })]));
     expect(result?.voiceTemplateDraft).toEqual({
       ...template!.identity, targetFieldIds: context.template.targetFieldIds,

@@ -22,7 +22,7 @@ import { resolveOutpatientEmrFinalDictionaryItem } from '../lib/outpatientEmrDic
 import { patchVoiceRecordFieldEdit } from '../lib/voiceOutpatientEmrFieldEdit';
 import { reviewedPhysicalExamDetailField, reviewedPhysicalExamDetailValue } from '../lib/outpatientEmrStructuredProjection';
 import { extractPhysicalExamVitalValues, stripPhysicalExamStructuredNarrative } from '@features/clinical-result/physicalExamVitalTemplate';
-import { describeOutpatientTemplateReferences, getPreparedVoiceOutpatientTemplate, matchesVoiceOutpatientRecognitionTemplate } from '../lib/voiceOutpatientEmrRecognition';
+import { buildVoiceOutpatientEmrDocument, describeOutpatientTemplateReferences, getPreparedVoiceOutpatientEmrDocument, getPreparedVoiceOutpatientTemplate, matchesVoiceOutpatientRecognitionTemplate, prepareVoiceOutpatientRecognitionTemplate } from '../lib/voiceOutpatientEmrRecognition';
 import { buildVoiceOutpatientEmrPatientInput } from '../lib/voiceOutpatientEmr';
 import {
   voiceOutpatientEmrDraftCache, type ReviewedVoiceSections, type VoiceOutpatientEmrReviewSnapshot,
@@ -48,6 +48,10 @@ import {
 import { useVoiceOutpatientEmrTemplateSource } from './useVoiceOutpatientEmrTemplateSource';
 import { useVoiceOutpatientEmrSupplements, type VoiceOutpatientEmrSupplements } from './useVoiceOutpatientEmrSupplements';
 
+function matchesTemplateRequest(previous: OutpatientEmrAnalysisRequest, next: OutpatientEmrAnalysisRequest): boolean {
+  return isSameOutpatientEmrAnalysisRequestSnapshot({ ...previous, recordContext: next.recordContext }, next);
+}
+
 function comparableChapterText(text: string): string {
   return text.normalize('NFKC').replace(/[\s，,。；;：:！？!?]/gu, '');
 }
@@ -68,6 +72,8 @@ export interface VoiceOutpatientEmrRecordOptions {
   context: Ref<VoiceOutpatientEmrStartContext | null>;
   patient: Ref<AppPatient | null | undefined>;
   recordContext: Ref<OutpatientEmrRecordContext | null>;
+  chronicRefillRound?: Readonly<Ref<string | undefined>>;
+  prepareChronicDocument?: Readonly<Ref<boolean>>;
   enabled: Ref<boolean>;
   awaitingFeedback?: Readonly<Ref<boolean>>;
   initialDraft?: Readonly<Ref<VoiceOutpatientEmrInitialDraft | null | undefined>>;
@@ -87,6 +93,9 @@ export function useVoiceOutpatientEmrRecord(
   const analyzeFields = dependencies.analyzeFields ?? analyzeOutpatientEmrFields;
   const analysis = useOutpatientEmrAnalysis({
     ...dependencies,
+    // The cache checks the chronic round. The analysis still checks the resolved hash and field rules.
+    canRestoreChronicRefillGeneration: (previous, next) => Boolean(options.chronicRefillRound?.value)
+      && matchesTemplateRequest(previous, next),
     isFieldInWriteback: (field, value, source) => isVoiceOutpatientEmrFieldBound(field, value, source)
       && !isVoiceOutpatientEmrFieldPlaceholder(field, value, fieldPlaceholders.value.get(field.id)),
     getPreparedVoiceTemplate: dependencies.getPreparedVoiceTemplate ?? ((request) => {
@@ -115,6 +124,8 @@ export function useVoiceOutpatientEmrRecord(
   let revision = 0;
   let restoreScheduled = false;
   let appliedInitialDraft = '';
+  let appliedChronicRefillRound: string | undefined;
+  let appliedChronicContext: VoiceOutpatientEmrStartContext | null = null;
   let pendingReviewedEdits: { owner: VoiceOutpatientEmrStartContext; values: ReviewedVoiceSections } | null = null;
   const reviewedSections = shallowRef<ReviewedVoiceSections>({});
   const sectionRuns = new Map<string, { controller: AbortController; finished: Promise<void> }>();
@@ -123,7 +134,12 @@ export function useVoiceOutpatientEmrRecord(
   const currentRequest = computed<OutpatientEmrAnalysisRequest | null>(() => {
     const context = templateSource.matchingContext.value;
     const patient = options.patient.value;
-    const recordContext = options.recordContext.value ?? (options.initialDraft?.value || options.awaitInitialDraft?.value ? {} : null);
+    const chronicRound = options.chronicRefillRound?.value;
+    const activeChronic = chronicRound && chronicRound === appliedChronicRefillRound && context === appliedChronicContext;
+    const cachedChronic = chronicRound && voiceOutpatientEmrDraftCache.draft?.chronicRefillRound === chronicRound
+      ? voiceOutpatientEmrDraftCache.draft : null;
+    const liveRecord = options.recordContext.value;
+    const recordContext = liveRecord ?? (options.initialDraft?.value || options.awaitInitialDraft?.value || activeChronic || cachedChronic ? {} : null);
     if (
       !options.enabled.value
       || !context
@@ -131,7 +147,7 @@ export function useVoiceOutpatientEmrRecord(
       || !templateSource.prepared.value
     ) return null;
 
-    return {
+    const next = {
       ...context.template,
       visitId: context.visitId,
       targetFieldIds: [...context.template.targetFieldIds],
@@ -145,10 +161,12 @@ export function useVoiceOutpatientEmrRecord(
         ageText: patient?.ageText,
       }),
     };
+    // An empty set of selections still belongs to the mounted or restored chronic draft.
+    if (!liveRecord && !activeChronic && cachedChronic && !matchesTemplateRequest(cachedChronic.request, next)) return null;
+    return next;
   });
 
-  // Background diagnosis/treatment refreshes can finish while HIS saves a record-only batch.
-  // Keep the submitted draft editable on failure; fresh changes after feedback start a new analysis.
+  // Live facts can move on while an existing template draft continues to own its fields.
   const deferredClinicalRequest = shallowRef<OutpatientEmrAnalysisRequest | null>(null);
   const isCurrent = computed(() => Boolean(
     currentRequest.value
@@ -167,11 +185,39 @@ export function useVoiceOutpatientEmrRecord(
     const template = analysis.template.value;
     return template ? parseOutpatientEmrNarrative(template.sanitizedHtml, template.targetFields) : [];
   });
+  const chronicDocument = shallowRef<VoiceOutpatientEmrDocument>();
+  const documentError = shallowRef('');
+  const documentAttempt = shallowRef(0);
+  const chronicRound = () => options.chronicRefillRound?.value;
+  const initialChronicFieldsReady = shallowRef(false);
+  watch([templateSource.matchingContext, chronicRound, analysis.analysisStatus, isCurrent],
+    ([context, round, status, current], [previous, previousRound]) => {
+      if (context !== previous || round !== previousRound) initialChronicFieldsReady.value = false;
+      if (context && round && status === 'ready' && current) initialChronicFieldsReady.value = true;
+    }, { immediate: true, flush: 'sync' });
+  const chronicFieldsPending = computed(() => Boolean(chronicRound() && options.context.value && !initialChronicFieldsReady.value));
+  watch([templateSource.matchingContext, chronicRound, () => options.prepareChronicDocument?.value, documentAttempt],
+    async ([context, round, prepare], _, onCleanup) => {
+      chronicDocument.value = undefined;
+      documentError.value = '';
+      if (!context || !round) return;
+      chronicDocument.value = getPreparedVoiceOutpatientEmrDocument(context);
+      if (chronicDocument.value || !prepare) return;
+      let active = true;
+      onCleanup(() => { active = false; });
+      try {
+        const template = await prepareVoiceOutpatientRecognitionTemplate(context, [], () => active);
+        if (active && template) chronicDocument.value = buildVoiceOutpatientEmrDocument(template);
+      } catch (error) {
+        if (active) documentError.value = error instanceof Error ? error.message : '门诊模板准备失败。';
+      }
+    }, { immediate: true, flush: 'sync' });
+  const resultDocument = computed(() => chronicRound() ? chronicDocument.value : options.document?.value);
   const preparedTemplate = computed(() => {
     const context = templateSource.matchingContext.value;
     if (!context) return;
     // Preparing the stream and finishing it share the same approved instance.
-    const document = options.document?.value;
+    const document = resultDocument.value;
     return analysis.template.value ?? (document && getPreparedVoiceOutpatientTemplate(context)?.template);
   });
   const sourceChapters = computed(() => preparedTemplate.value
@@ -180,7 +226,7 @@ export function useVoiceOutpatientEmrRecord(
     chapter.fields.map(slot => [slot.field.id, slot.placeholder] as const))));
   const streamDocument = computed(() => {
     const context = templateSource.matchingContext.value;
-    const document = options.document?.value;
+    const document = resultDocument.value;
     const policy = preparedTemplate.value?.fieldPolicy;
     if (policy && (document?.snapshotId !== preparedTemplate.value?.snapshotId
       || document?.policyRevision !== policy.revision || document?.ruleSetVersion !== policy.ruleSetVersion)) return;
@@ -215,7 +261,7 @@ export function useVoiceOutpatientEmrRecord(
         : generated?.editableFieldIds ?? generated?.fieldIds.filter(id => streamed?.targetFieldIds.includes(id)) ?? [];
       const recordFields = [...new Set(fields.flatMap(field => field.recordField ? [field.recordField] : []))];
       const direct = outpatientEmrChapterTextField(chapter);
-      const legacyRecordText = !streamed && direct?.aiSuitable && direct.recordField && analysis.fieldValueSources.value[direct.id] !== 'doctor'
+      const legacyRecordText = !chronicRound() && !streamed && direct?.aiSuitable && direct.recordField && analysis.fieldValueSources.value[direct.id] !== 'doctor'
         && sourceChapters.value.filter(item => item.fields.some(slot => slot.editable && slot.field.recordField === direct.recordField)).length === 1
         ? options.getLegacyRecord?.()?.[direct.recordField] : undefined;
       const legacyValue = direct && legacyRecordText?.trim()
@@ -230,7 +276,7 @@ export function useVoiceOutpatientEmrRecord(
       const reviewedText = edit && !edit.fieldEditOnly && !edit.supplement
         && !(direct && isVoiceOutpatientEmrFieldPlaceholder(direct, edit.text, fieldPlaceholders.value.get(direct.id)))
         ? edit.text : undefined;
-      const text = reviewedText
+      const text = chronicFieldsPending.value ? generated?.text ?? '' : reviewedText
         ?? (options.streaming?.value && generated ? generated.text : rendered);
       const boundFieldIds = fields.filter(field => (
         field.id === direct?.id && Boolean(directText?.trim())
@@ -297,6 +343,7 @@ export function useVoiceOutpatientEmrRecord(
     pendingDoctorEdits = null;
     pendingEditFields = [];
     appliedInitialDraft = '';
+    appliedChronicContext = null;
     pendingReviewedEdits = null;
     clearVoiceOutpatientEmrRecordDraftCache();
     cacheEpoch = voiceOutpatientEmrDraftCache.epoch;
@@ -695,7 +742,8 @@ export function useVoiceOutpatientEmrRecord(
     });
   }, { flush: 'sync' });
 
-  watch([currentRequest, initialDraftKey, () => options.awaitInitialDraft?.value], ([nextRequest, draftKey, waiting]) => {
+  watch([currentRequest, initialDraftKey, () => options.awaitInitialDraft?.value, chronicRound], ([nextRequest, draftKey, waiting, chronicRound]) => {
+    const sameRound = appliedChronicRefillRound === chronicRound;
     const initialDraft = options.initialDraft?.value ?? undefined;
     if (!nextRequest && !analysis.request.value) {
       // A remounted result page restores its ordinary voice refs after setup.
@@ -706,6 +754,7 @@ export function useVoiceOutpatientEmrRecord(
     if (
       nextRequest
       && analysis.request.value
+      && sameRound
       && draftKey === appliedInitialDraft
       && isSameOutpatientEmrAnalysisRequestSnapshot(analysis.request.value, nextRequest)
     ) {
@@ -714,17 +763,18 @@ export function useVoiceOutpatientEmrRecord(
     }
 
     const previousRequest = analysis.request.value;
-    const sameSession = nextRequest && previousRequest
-      && isSameOutpatientEmrAnalysisRequestSnapshot({
-        ...previousRequest,
-        recordContext: nextRequest.recordContext,
-      }, nextRequest);
-    if (sameSession && (options.awaitingFeedback?.value || (initialDraft && appliedInitialDraft === draftKey))) {
+    const sameSession = sameRound && nextRequest && previousRequest
+      && matchesTemplateRequest(previousRequest, nextRequest);
+    // The chronic editor owns one mapped draft per round and template. Keep live clinical facts
+    // available to chapter edits, explicit retries and writeback without rerunning the full model.
+    if (sameSession && (options.awaitingFeedback?.value || ((chronicRound || initialDraft) && appliedInitialDraft === draftKey))) {
       deferredClinicalRequest.value = nextRequest;
       return;
     }
+    const matchesCachedRequest = chronicRound ? matchesTemplateRequest : isSameOutpatientEmrAnalysisRequestSnapshot;
     const cache = nextRequest && voiceOutpatientEmrDraftCache.draft
-      && isSameOutpatientEmrAnalysisRequestSnapshot(voiceOutpatientEmrDraftCache.draft.request, nextRequest)
+      && voiceOutpatientEmrDraftCache.draft.chronicRefillRound === chronicRound
+      && matchesCachedRequest(voiceOutpatientEmrDraftCache.draft.request, nextRequest)
       ? voiceOutpatientEmrDraftCache.draft : null;
     const generation = cache?.initialDraftKey === draftKey ? cache.generation : undefined;
     if (waiting && !initialDraft && !sameSession && !generation) {
@@ -734,28 +784,31 @@ export function useVoiceOutpatientEmrRecord(
     const preservedEdits = sameSession ? collectDoctorEdits() : cache?.values ?? null;
     const previousFields = analysis.targetFields.value.length ? analysis.targetFields.value : pendingEditFields;
     const preservedFields = sameSession ? previousFields : cache?.fields ?? [];
-    // Clinical/selection updates are new analysis rounds under the same HIS
-    // request. Disabling or replacing the session clears all retained edits.
+    // A new analysis within the same binding can restore its reviewed sections.
     const reviewedEdits = pendingReviewedEdits?.owner === templateSource.matchingContext.value && nextRequest ? pendingReviewedEdits : null;
     const sections = sameSession ? reviewedSections.value : cache?.reviewedSections ?? {};
     reset();
     reviewedSections.value = sections;
     pendingReviewedEdits = reviewedEdits;
     appliedInitialDraft = draftKey;
+    appliedChronicRefillRound = chronicRound;
+    appliedChronicContext = chronicRound && nextRequest ? templateSource.matchingContext.value : null;
     pendingDoctorEdits = preservedEdits;
     pendingEditFields = preservedFields;
     if (nextRequest) void analysis.start(nextRequest, initialDraft, generation);
   }, { immediate: true, flush: 'sync' });
 
   onScopeDispose(() => {
-    const request = currentRequest.value;
+    const request = appliedChronicRefillRound ? analysis.request.value : currentRequest.value;
     const values = collectDoctorEdits();
     if (cacheEpoch === voiceOutpatientEmrDraftCache.epoch && request && isCurrent.value) {
       const generation = analysis.getCompletedGeneration();
       voiceOutpatientEmrDraftCache.draft = generation || Object.keys(values).length || Object.keys(reviewedSections.value).length
-        ? { request, values, generation, initialDraftKey: appliedInitialDraft, reviewedSections: reviewedSections.value,
-          fields: analysis.targetFields.value.length ? analysis.targetFields.value : pendingEditFields }
-        : null;
+        ? {
+          request, chronicRefillRound: appliedChronicRefillRound, values, generation,
+          initialDraftKey: appliedInitialDraft, reviewedSections: reviewedSections.value,
+          fields: analysis.targetFields.value.length ? analysis.targetFields.value : pendingEditFields,
+        } : null;
     }
     stopSectionRuns();
     pendingDoctorEdits = null;
@@ -764,6 +817,10 @@ export function useVoiceOutpatientEmrRecord(
   });
 
   async function retry(): Promise<boolean> {
+    if (documentError.value) {
+      documentAttempt.value += 1;
+      return true;
+    }
     if (!canRetry.value) return false;
     const failedSections = Object.keys(reviewedSections.value).filter(key => reviewedSections.value[key].error);
     if (failedSections.length) {
@@ -785,6 +842,7 @@ export function useVoiceOutpatientEmrRecord(
       reset();
       reviewedSections.value = sections;
       appliedInitialDraft = initialDraftKey.value;
+      appliedChronicContext = options.chronicRefillRound?.value ? templateSource.matchingContext.value : null;
       pendingDoctorEdits = edits;
       pendingEditFields = fields;
       return analysis.start(latest);
@@ -824,6 +882,8 @@ export function useVoiceOutpatientEmrRecord(
 
   return {
     ...analysis,
+    documentError,
+    chronicFieldsPending,
     analysisErrorCode: computed(() => templateSource.error.value instanceof OutpatientEmrError
       ? templateSource.error.value.code : analysis.analysisErrorCode.value),
     analysisErrorMessage: computed(() => templateSource.error.value?.message || sectionError.value || analysis.analysisErrorMessage.value),
