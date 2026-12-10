@@ -11,6 +11,11 @@ on:
         description: '本次候选包默认 PCIE Server 地址；留空沿用仓库 VITE_REGIONAL_BASE_URL'
         required: false
         type: string
+      include_update_manifest:
+        description: '在候选 Artifact 中附带 Windows 签名更新包与 latest.json'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: test-build-${{ github.ref }}-${{ inputs.version }}
@@ -131,6 +136,26 @@ jobs:
           mkdir -p dist
           node -e "require('fs').writeFileSync('dist/test-build-manifest.json', JSON.stringify({ version: process.env.CANDIDATE_VERSION, platform: process.env.CANDIDATE_PLATFORM, commit: process.env.GITHUB_SHA, ref: process.env.GITHUB_REF, published: false }, null, 2) + '\n')"
 
+      - name: Prepare candidate update metadata for PCIE Server import
+        if: inputs.include_update_manifest && matrix.artifact == 'windows-x86_64'
+        shell: bash
+        env:
+          CANDIDATE_VERSION: ${{ inputs.version }}
+          BUNDLE_PATH: ${{ matrix.bundle_path }}
+          REGIONAL_BASE_URL: ${{ inputs.regional_base_url || vars.VITE_REGIONAL_BASE_URL || 'http://127.0.0.1:8080' }}
+        run: |
+          node scripts/package-windows-internal-update.mjs \
+            --artifacts-dir "$BUNDLE_PATH" \
+            --output-dir dist/candidate-update \
+            --base-url "${REGIONAL_BASE_URL%/}/v1/client/releases/testing/files/windows-x86_64" \
+            --version "$CANDIDATE_VERSION" \
+            --channel testing
+          node scripts/validate-release-assets.mjs \
+            --assets-dir dist/candidate-update \
+            --tag "v$CANDIDATE_VERSION" \
+            --tauri-config src-tauri/tauri.conf.json \
+            --targets windows-x86_64
+
       - name: Upload candidate artifact
         uses: actions/upload-artifact@v4
         with:
@@ -138,5 +163,6 @@ jobs:
           path: |
             ${{ matrix.bundle_path }}
             dist/test-build-manifest.json
+            dist/candidate-update/
           if-no-files-found: error
           retention-days: 14

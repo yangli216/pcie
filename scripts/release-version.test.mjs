@@ -127,7 +127,11 @@ test('test build workflow uploads artifacts without creating a release channel',
   assert.match(cargoIgnore, /^!Cargo\.lock$/m);
   assert.doesNotMatch(workflow, /yarn release:test --version/);
   assert.match(workflow, /published: false/);
-  assert.doesNotMatch(workflow, /gh release|releaseDraft|latest\.json|git tag/);
+  assert.doesNotMatch(workflow, /gh release|releaseDraft|git tag/);
+  assert.match(workflow, /include_update_manifest:\n(?:[^\n]+\n){3}\s+default: false/);
+  assert.match(workflow, /if: inputs\.include_update_manifest && matrix\.artifact == 'windows-x86_64'/);
+  assert.match(workflow, /node scripts\/package-windows-internal-update\.mjs/);
+  assert.match(workflow, /node scripts\/validate-release-assets\.mjs/);
   assert.match(formalReleaseScript, /branch !== 'main'/);
   assert.match(formalReleaseScript, /status', '--porcelain/);
   assert.match(formalReleaseScript, /release-preflight\.mjs/);

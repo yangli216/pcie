@@ -12,6 +12,8 @@
 
 浏览器组件预览同样直接加载当前源码，并注明合成依赖及验证边界；不能将组件预览当作原生桌面验收。需要制作安装包时，遵守 [测试构建规则](./AGENTS.md#硬约束禁止)。
 
+GitHub `Test Build` 构建 Windows x64 候选包。用户需要 PCIE Server 导入材料时，启用 `include_update_manifest`（默认关闭）。导入清单使用 `regional_base_url` 或既有仓库变量，均为空时使用客户端默认 `http://127.0.0.1:8080`。Artifact 内的 `dist/candidate-update/testing/` 包含 `latest.json` 与同次构建的签名 MSI。管理端导入后按目标通道建立实际下载地址。工作流只上传 Actions Artifact。
+
 ## 分段语音转写
 
 停录审核运行 `useVoiceTranscriptionReview.test.ts` 与 `VoiceCapsule.test.ts`，使用合成录音覆盖[分段 ASR 与停录恢复](../TESTING_STRATEGY.md#34-分段-asr-与停录恢复)中的客户端场景。
