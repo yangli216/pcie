@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { isVoiceOutpatientEmrFieldBound } from '../lib/outpatientEmrDraftSource';
 import { outpatientEmrReviewFieldTitle } from '../lib/outpatientEmrNarrative';
 import type { OutpatientEmrNarrativeSection } from '../lib/outpatientEmrNarrative';
 import type { OutpatientEmrFieldValueSource } from '../types';
@@ -32,7 +33,8 @@ const groups = computed(() => props.chapters.map(chapter => ({
           :source="sources[field.id]" :conflict="conflicts.has(field.id)" :editable="editable"
           @update-field="(id, value) => emit('update-field', id, value)"
         />
-        <button v-if="editable && (sources[field.id] === 'template' || sources[field.id] === 'unmentioned-default')" type="button"
+        <button v-if="editable && (sources[field.id] === 'template' ||
+          (sources[field.id] === 'unmentioned-default' && !isVoiceOutpatientEmrFieldBound(field, values[field.id], sources[field.id])))" type="button"
           @click="emit('update-field', field.id, values[field.id])">
           {{ sources[field.id] === 'template' ? '确认采用此模板预置' : '确认采用此默认项' }}
         </button>

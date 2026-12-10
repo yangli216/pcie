@@ -141,6 +141,7 @@ export interface EventListenersOptions {
   hasCachedVoiceResult: (patient?: AppPatient | null) => boolean;
   /** 当前语音结果现场（包含生成中和部分产物）是否仍存在 */
   hasActiveVoiceResult: () => boolean;
+  isVoiceResultVisible?: () => boolean;
   /** 队列化快进模式自动触发请求 */
   queueConsultationAssistTrigger: (kind: ConsultationAssistAction) => void;
   /** 读取并固定 start-voice 中可选的动态门诊模板续接规格 */
@@ -257,6 +258,7 @@ export function useEventListeners(options: EventListenersOptions) {
   const { handleStartVoice, handleVoiceDeepLink, openChronicRefill, cancelPendingStart } = useVoiceConsultationEntryController({
     currentPatient, currentView, isWorking,
     hasActiveVoiceResult: options.hasActiveVoiceResult,
+    isVoiceResultVisible: options.isVoiceResultVisible,
     ensureReceptionContext, mergeCurrentPatient,
     prepareVoiceOutpatientEmr, refreshVoiceOutpatientEmr,
     rememberVoiceForChronicRefill: options.rememberVoiceForChronicRefill,

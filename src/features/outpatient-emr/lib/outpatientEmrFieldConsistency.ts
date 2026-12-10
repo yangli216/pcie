@@ -19,7 +19,7 @@ function compact(value: string): string {
   return value.normalize('NFKC').replace(/\s+/gu, '');
 }
 
-function resolveFlagPolarity(
+export function resolveFlagPolarity(
   field: OutpatientEmrTemplateField,
   value: string,
 ): 'positive' | 'negative' | null {

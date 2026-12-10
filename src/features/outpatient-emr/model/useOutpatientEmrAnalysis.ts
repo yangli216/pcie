@@ -29,6 +29,7 @@ import { isAdministrativeTemplateSlot } from '../lib/outpatientEmrPromptGenerato
 import { findOutpatientEmrFieldConflicts } from '../lib/outpatientEmrFieldConsistency';
 import { isSameOutpatientEmrAnalysisRequestSnapshot } from '../lib/outpatientEmrRequestIdentity';
 import { resolveOutpatientEmrStructuredFieldValues } from '../lib/outpatientEmrStructuredProjection';
+import { readOutpatientEmrPastHistoryFacts, resolveOutpatientEmrPastHistoryPresenceFlags } from '../lib/outpatientEmrPastHistoryFlags';
 import type {
   OutpatientEmrAnalysisRequest,
   OutpatientEmrAnalysisStatus,
@@ -290,6 +291,7 @@ export function useOutpatientEmrAnalysis(
         recordContext: nextRequest.recordContext,
         fields: parsedTemplate.targetFields,
       });
+      const narrative = parseOutpatientEmrNarrative(parsedTemplate.sanitizedHtml, parsedTemplate.targetFields);
       const initialDrafts = parsedTemplate.targetFields.map((field) => {
         if (!editedFieldIds.has(field.id) && Object.prototype.hasOwnProperty.call(structuredValues, field.id)) {
           return [field.id, { value: structuredValues[field.id], source: 'structured' }] as const;
@@ -329,19 +331,29 @@ export function useOutpatientEmrAnalysis(
       const generatedValues = priorValues ?? await analyzeFields({
         request: withOutpatientEmrDoctorEdits(localRequest, doctorTemplateEdits),
         fields: modelFields,
-        templateNarrative: describeOutpatientEmrNarrative(parseOutpatientEmrNarrative(parsedTemplate.sanitizedHtml, parsedTemplate.targetFields), identityWords),
+        templateNarrative: describeOutpatientEmrNarrative(narrative, identityWords),
         templateReferenceChapters: describeOutpatientTemplateReferences(parsedTemplate, prepared.source.templateDefinition, identityWords, modelFields),
         ...(parsedTemplate.templateSourceNotes?.length ? { templateSourceNotes: parsedTemplate.templateSourceNotes } : {}),
         signal: abortController.signal,
       });
       if (token !== runToken || abortController.signal.aborted) return false;
 
+      const historyFlags = resolveOutpatientEmrPastHistoryPresenceFlags({
+        sections: narrative,
+        fields: modelFields,
+        facts: readOutpatientEmrPastHistoryFacts(nextRequest.recordContext),
+      });
       const mergedValues = { ...fieldValues.value };
       const mergedSources = { ...fieldValueSources.value };
       parsedTemplate.targetFields.forEach((field) => {
         if (!field.aiSuitable || editedFieldIds.has(field.id) || revisedDuringGeneration.has(field.id)) return;
         if (Object.prototype.hasOwnProperty.call(structuredValues, field.id)) return;
         const value = Object.prototype.hasOwnProperty.call(generatedValues, field.id) ? generatedValues[field.id] : undefined;
+        if (value == null && Object.prototype.hasOwnProperty.call(historyFlags, field.id)) {
+          mergedValues[field.id] = historyFlags[field.id];
+          mergedSources[field.id] = historyFlags[field.id] ? 'structured' : 'empty';
+          return;
+        }
         const draft = resolveOutpatientEmrModelDraft(field, generatedControlValue(field.id, value === undefined ? '' : value));
         mergedValues[field.id] = draft.value;
         mergedSources[field.id] = draft.source;

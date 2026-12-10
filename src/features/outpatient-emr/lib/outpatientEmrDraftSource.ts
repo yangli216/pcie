@@ -3,18 +3,25 @@ import type {
   OutpatientEmrTemplateField,
 } from '../types';
 import { resolveOutpatientEmrFinalDictionaryItem } from './outpatientEmrDictionary';
-import { resolveOutpatientEmrUnmentionedDefault } from './outpatientEmrPromptGenerator';
+import { resolveFlagPolarity } from './outpatientEmrFieldConsistency';
+import {
+  isOutpatientEmrPastHistoryPresenceFlag,
+  resolveOutpatientEmrUnmentionedDefault,
+} from './outpatientEmrPromptGenerator';
 
 export interface OutpatientEmrDraftValue {
   value: string;
   source: OutpatientEmrFieldValueSource;
 }
 
-/** Only case-derived values and deliberate text clears can be submitted by the voice result page. */
+/** Past-history defaults can be confirmed with the chapter. Other defaults are adopted individually. */
 export function isVoiceOutpatientEmrFieldBound(
   field: OutpatientEmrTemplateField, value: string | undefined, source: OutpatientEmrFieldValueSource | undefined,
 ): boolean {
-  if (typeof value !== 'string' || !source || source === 'template' || source === 'empty' || source === 'unmentioned-default') return false;
+  if (typeof value !== 'string' || !source || source === 'template' || source === 'empty') return false;
+  if (source === 'unmentioned-default') {
+    return isOutpatientEmrPastHistoryPresenceFlag(field) && resolveFlagPolarity(field, value) === 'negative';
+  }
   return Boolean(value.trim()) || (source === 'doctor' && !field.dictionaryItems.length);
 }
 

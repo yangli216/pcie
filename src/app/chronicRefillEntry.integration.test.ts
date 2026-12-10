@@ -12,11 +12,12 @@ import { buildVoiceOutpatientEmrDocument, prepareVoiceOutpatientRecognitionTempl
 import { syntheticReceipt } from '@/test/template-parsing/outpatientFieldPolicyFixture';
 import { medicalDataService } from '@/services/medicalData';
 import { audioRecorder } from '@/services/audioRecorder';
+import { RealtimeSpeechService } from '@/services/aliyunSpeech';
 import { buildPatientContext } from '@/utils/patientContext';
 
 const host = vi.hoisted(() => ({
   listeners: new Map<string, Set<(event: { event: string; id: number; payload: unknown }) => void>>(),
-  cancelRound: vi.fn(), requestTemplate: vi.fn(), analyzeFields: vi.fn(), submit: vi.fn(), assess: vi.fn(), hisAdapter: vi.fn(), cancelPending: vi.fn(),
+  cancelRound: vi.fn(), requestTemplate: vi.fn(), analyzeFields: vi.fn(), submit: vi.fn(), assess: vi.fn(), hisAdapter: vi.fn(), cancelPending: vi.fn(), voiceStream: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/core', async original => ({
@@ -64,6 +65,7 @@ vi.mock('@/services/consultationUserLog', async original => ({
 }));
 vi.mock('@/services/llm', async original => ({
   ...await original<typeof import('@/services/llm')>(), analyzePatientRisks: async () => [],
+  chatStream: host.voiceStream,
   chatFast: (_messages: unknown, _t: unknown, _m: unknown, _profile: unknown, opts: { traceContext?: { scene?: string } }) =>
     opts?.traceContext?.scene === 'outpatient-emr-analysis'
       ? host.analyzeFields() : Promise.resolve('{"items":[],"isNeeded":false}'),
@@ -116,6 +118,7 @@ beforeEach(() => {
   host.submit.mockReset();
   host.cancelPending.mockReset();
   host.cancelRound.mockReset();
+  host.voiceStream.mockReset();
   host.hisAdapter.mockReset().mockReturnValue(null);
   host.assess.mockReset().mockReturnValue({
     diagnosis: '高血压', diagnoses: ['高血压'], diagnosisGroups: ['高血压'], medications: [], chronicVisitCount: 1,
@@ -339,6 +342,7 @@ async function doubleClickBall() {
   const assistantLayer = container.querySelector<HTMLElement>('.assistant-layer')!;
   await vi.waitFor(() => {
     expect(ballLayer.style.display).not.toBe('none');
+    expect(ballLayer.classList.contains('is-content-hidden')).toBe(false);
     expect(assistantLayer.style.display).toBe('none');
   });
   container.querySelector('.floating-ball')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
@@ -752,6 +756,75 @@ function recordLines(element: ParentNode) {
 }
 
 describe('ordinary voice and chronic refill on the same HIS template', () => {
+  it.each([
+    { first: 'voice', withLookup: true },
+    { first: 'chronic-refill', withLookup: true },
+    { first: 'voice', withLookup: false },
+  ] as const)('writes and reopens both channels starting with $first (refill lookup: $withLookup)', async ({ first, withLookup }) => {
+    const voiceTemplate = { ...template, requestId: 'SYN-ALTERNATE-VOICE' };
+    const refillTemplate = withLookup ? { ...template, requestId: 'SYN-ALTERNATE-REFILL' } : voiceTemplate;
+    const voiceText = '合成语音咳嗽三天';
+    host.requestTemplate.mockResolvedValue(refillTemplate);
+    vi.mocked(generateChronicRefillRecord).mockResolvedValue(partial);
+    vi.spyOn(audioRecorder, 'start').mockResolvedValue();
+    vi.spyOn(RealtimeSpeechService.prototype, 'start').mockResolvedValue();
+    vi.spyOn(medicalDataService, 'ensureDiagnosisCatalogReady').mockResolvedValue();
+    host.voiceStream.mockImplementation(async (_messages, emit: (chunk: string) => void) => {
+      const events = [
+        { event: 'template_chapter', data: { chapterId: 'chief', fieldValues: { 主诉文本: voiceText } } },
+        { event: 'record_core', data: { chiefComplaint: voiceText } },
+        { event: 'history_context', data: {} },
+        { event: 'diagnoses', data: [] },
+        { event: 'recommendation_plan', data: { mode: 'explicit_only' } },
+        { event: 'record_suggestions', data: [] },
+        { event: 'explicit_orders', data: [] },
+        { event: 'record_extra', data: {} },
+        { event: 'done', data: {} },
+      ];
+      emit(events.map(event => JSON.stringify(event)).join('\n') + '\n');
+    });
+
+    await receiveForRefill(patient, withLookup);
+    const order = first === 'voice' ? ['voice', 'chronic-refill'] : ['chronic-refill', 'voice'];
+    for (const [index, channel] of [...order, ...order].entries()) {
+      const isRefill = channel === 'chronic-refill';
+      const reopening = index >= order.length;
+      const source = isRefill ? refillTemplate : voiceTemplate;
+      const chiefComplaint = isRefill ? record.chiefComplaint : voiceText;
+      const initialEdit = chiefComplaint + '，第一次核对';
+      const edited = reopening ? chiefComplaint + '，再次调整' : initialEdit;
+      if (isRefill) {
+        refillAction()!.click();
+      } else {
+        const entry = reopening ? { ...source, requestId: 'SYN-VOICE-REOPEN-NEW-INCIDENTAL-ID' } : source;
+        deliver('start-voice-consultation', { ...patient, outpatientEmr: entry });
+        if (!reopening) {
+          await vi.waitFor(() => expect(container.querySelector('.voice-capsule-wrapper')).not.toBeNull());
+          deliver('debug-simulate-voice-transcript', { requestId: source.requestId, transcript: '这三天有些咳嗽' });
+        }
+      }
+      await vi.waitFor(() => {
+        expect(resultPanel()?.textContent).toContain(reopening ? initialEdit : chiefComplaint);
+        expect(resultSubmit()?.disabled).toBe(false);
+      });
+      expect(host.submit).toHaveBeenCalledTimes(index);
+      await editComplaint(edited);
+      resultSubmit()!.click();
+      await vi.waitFor(() => expect(host.submit).toHaveBeenCalledTimes(index + 1));
+      const payload = host.submit.mock.calls[index][0];
+      expect(payload).toMatchObject({
+        consultationId: patient.idVis, requestId: source.requestId, fieldValues: { 主诉文本: edited },
+      });
+      expect(payload.templateBindingSource).toBe(isRefill && withLookup ? 'reception' : undefined);
+      deliver('consultation-reference-feedback', {
+        consultationId: patient.idVis, requestId: source.requestId, referenceType: 'batch', action: 'batch', status: 'success',
+      });
+      await vi.waitFor(() => expect(refillAction()?.disabled).toBe(false));
+    }
+    expect(host.voiceStream).toHaveBeenCalledOnce();
+    expect(host.requestTemplate).toHaveBeenCalledTimes(withLookup ? 1 : 0);
+  });
+
   it.each<HistoryLayout>(['compound', 'preset', 'empty'])('opens the ordinary empty chapters before rendering formal chronic fields (%s)', async layout => {
     const source = firstScreenTemplate(layout);
     const context = { visitId: patient.idVis, template: source };

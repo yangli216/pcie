@@ -9,7 +9,7 @@
  *
  * 设计要点：
  *  - 会话槽位（symptom / voice / inpatient-emr）各自独立，可以同时存在；
- *  - 切换患者时旧会话不丢弃，但跨自然日自动失效；
+ *  - 门诊结束或切换患者时清除门诊槽位，各槽位跨自然日自动失效；
  *  - 由于内存中的组件状态依赖 `v-show` / `v-if` 在 currentView 不变时保留，
  *    本模块只记录"是否最小化、最近一次时间、对应患者就诊 ID"等元数据，
  *    具体业务状态由各组件自己维护或写入各自的缓存（参见 useVoiceConsultation 的 editorSnapshot）。
@@ -184,10 +184,9 @@ export function useMinimizedSessions() {
     flush();
   }
 
-  function clearAll(): void {
+  function clearOutpatient(): void {
     symptomSession.value = null;
     voiceSession.value = null;
-    inpatientEmrSession.value = null;
     flush();
   }
 
@@ -213,6 +212,6 @@ export function useMinimizedSessions() {
     record,
     recordByAnchor,
     clear,
-    clearAll,
+    clearOutpatient,
   };
 }

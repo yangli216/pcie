@@ -1,6 +1,6 @@
 #[cfg(any(feature = "win7-legacy", test))]
 use semver::Version;
-use std::collections::VecDeque;
+use crate::consultation_events::ConsultationEvents;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
@@ -98,12 +98,12 @@ pub struct ConsultationResult {
 const CONSULTATION_EVENT_QUEUE_LIMIT: usize = 100;
 
 mod commands;
+mod consultation_events;
 mod refill_templates;
 
 pub struct AppState {
     pub current_consultation: Mutex<Option<PatientInfo>>,
-    pub last_result: Mutex<Option<ConsultationResult>>,
-    pub event_queue: Mutex<VecDeque<ConsultationResult>>,
+    pub(crate) events: Mutex<ConsultationEvents>,
     pub(crate) refill_templates: refill_templates::RefillTemplates,
     pub browser_context: Mutex<Option<BrowserContext>>,
     pub result_tx: tokio::sync::broadcast::Sender<()>,
@@ -115,50 +115,15 @@ pub fn append_consultation_event(
     state: &SharedAppState,
     result: ConsultationResult,
 ) -> Result<(), String> {
-    {
-        let mut last_result = state
-            .last_result
-            .lock()
-            .map_err(|error| error.to_string())?;
-        *last_result = Some(result.clone());
-    }
-    queue_consultation_event(state, result)
-}
-
-fn queue_consultation_event(
-    state: &SharedAppState,
-    result: ConsultationResult,
-) -> Result<(), String> {
-    {
-        let mut event_queue = state
-            .event_queue
-            .lock()
-            .map_err(|error| error.to_string())?;
-        event_queue.push_back(result);
-        while event_queue.len() > CONSULTATION_EVENT_QUEUE_LIMIT {
-            event_queue.pop_front();
-        }
-    }
-
+    state.events.lock()
+        .map_err(|error| error.to_string())?
+        .append_result(result);
     let _ = state.result_tx.send(());
     Ok(())
 }
 
 pub fn clear_consultation_events(state: &SharedAppState) -> Result<(), String> {
-    {
-        let mut last_result = state
-            .last_result
-            .lock()
-            .map_err(|error| error.to_string())?;
-        *last_result = None;
-    }
-    {
-        let mut event_queue = state
-            .event_queue
-            .lock()
-            .map_err(|error| error.to_string())?;
-        event_queue.clear();
-    }
+    *state.events.lock().map_err(|error| error.to_string())? = ConsultationEvents::default();
     Ok(())
 }
 
@@ -678,8 +643,8 @@ fn cancel_pending_for_current_reception(state: &SharedAppState) -> Result<bool, 
     let current = state.current_consultation.lock().map_err(|error| error.to_string())?;
     let Some(patient) = current.as_ref() else { return Ok(false); };
     let consultation_id = patient.id_pi.clone();
-    let mut last_result = state.last_result.lock().map_err(|error| error.to_string())?;
-    if last_result.is_some() {
+    let mut events = state.events.lock().map_err(|error| error.to_string())?;
+    if !events.history().is_empty() {
         return Ok(false);
     }
 
@@ -688,7 +653,7 @@ fn cancel_pending_for_current_reception(state: &SharedAppState) -> Result<bool, 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let cancelled = ConsultationResult {
+    events.append_result(ConsultationResult {
         status: Some("cancelled".to_string()),
         consultation_id,
         timestamp,
@@ -696,9 +661,8 @@ fn cancel_pending_for_current_reception(state: &SharedAppState) -> Result<bool, 
             "resultType": "cancelled",
             "reason": "User closed the consultation window"
         }),
-    };
-    *last_result = Some(cancelled.clone());
-    queue_consultation_event(state, cancelled)?;
+    });
+    let _ = state.result_tx.send(());
     println!("cancel_consultation_if_pending: wrote cancelled result and notified.");
     Ok(true)
 }
@@ -939,8 +903,7 @@ pub fn run() {
     let (result_tx, _) = tokio::sync::broadcast::channel(16);
     let state = Arc::new(AppState {
         current_consultation: Mutex::new(None),
-        last_result: Mutex::new(None),
-        event_queue: Mutex::new(VecDeque::new()),
+        events: Mutex::default(),
         refill_templates: Default::default(),
         browser_context: Mutex::new(None),
         result_tx,

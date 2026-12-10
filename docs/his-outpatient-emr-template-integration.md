@@ -33,7 +33,7 @@ HIS 当前模板 ──接口一上传──> PCIE 接诊 / 分析 ──医生�
 | 返回含义 | 受理并打开 PCIE；最终病历等待接口二 |
 | 完整报文 | [语音模板上传请求](examples/outpatient-emr/voice-upload.request.json)、[受理响应](examples/outpatient-emr/voice-upload.response.json) |
 
-如果 HIS 先接诊，再通过“语音问诊”调用上表的 `startVoice`，医生随后点击“复诊配药”时会复用此次传入的 `outpatientEmr`。首屏、编辑器和回写共用其模板、目标字段和请求 ID。HIS 在语音启动时传一次即可。
+如果 HIS 先接诊，再通过“语音问诊”调用上表的 `startVoice`，医生随后点击“复诊配药”时会复用此次传入的 `outpatientEmr`。首屏、编辑器和回写共用其模板、目标字段和请求 ID。同一启动轮次内，HIS 在语音启动时传一次即可。已有独立语音结果时，从胶囊首次打开复诊配药使用接诊模板或按需获取当前文书。
 
 仅通过接诊打开慢病窗口的 HIS 可在 `await mh.receivePatient(idPi, { idVis, outpatientEmr })` 中提供同样的六字段模板，对应 `POST /api/consultation/receive`。桌面端未启动时，SDK 用无参数的 `med-hermes://launch` 唤起应用，再通过 HTTP 重发完整接诊请求。使用接诊传入的模板回写时，结果带 `templateBindingSource: "reception"`。
 

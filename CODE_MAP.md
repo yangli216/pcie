@@ -58,6 +58,8 @@ Win7 原生兼容构建：`scripts/win7-cargo-runner.mjs` 管理独立 `src-taur
 
 从接诊胶囊点击“复诊配药”时，[门诊模板工作流](src/features/outpatient-emr/model/useVoiceOutpatientEmrWorkflow.ts)绑定当前患者和就诊的 HIS 模板。复诊配药和语音门诊共享[模板章节文档](src/features/outpatient-emr/lib/voiceOutpatientEmrRecognition.ts)和[病历字段编辑器](src/features/outpatient-emr/model/useVoiceOutpatientEmrRecord.ts)。慢病首屏展示空章节，正式字段就绪后保留本轮的字段和医生修改。
 
+[App.vue](src/App.vue) 分别挂载语音门诊和复诊配药的共享结果页实例。[复诊恢复](src/features/reception/model/useChronicRefillSuspension.ts)与 [语音控制器](src/composables/useVoiceConsultation.ts)各自管理结果轮次，按原入口恢复上次回写的编辑现场。
+
 语音流式输出顺序：`features/voice-consultation/lib/voiceIntentStreamProtocol.ts` 统一诊断/路由优先、候选随后到达的当前请求协议，并对托管提示词的完整 NDJSON 示例只重排原行；运行时协议同时固定普通语音西医诊断推荐使用国家医保 ICD-10 2.0 目录口径，确保托管 Prompt override 不能绕过；`prompts.ts` 与 PCIE Server 内置提示词同步 v1.5。
 
 语音耗时观测：`features/voice-consultation/model/voiceTimingTracker.ts`（轮次隔离、阶段/span、控制台报告）+ `useVoiceTimingPresentation.ts`（DOM 更新与初始结果就绪观测）；录音确认、语音 controller、意图识别和结果页只接入探针，不修改临床流程。

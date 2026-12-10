@@ -335,20 +335,58 @@
     }
   }
 
-  function stillAuthorizedBaiyunRefill(owner) {
+  function sameBaiyunTemplateDefinition(first, second) {
+    if (first === second) return true;
+    function schema(source) {
+      return JSON.stringify(JSON.parse(source).map(function (chapter) {
+        if (!Array.isArray(chapter.eles)) return chapter;
+        return assign({}, chapter, { eles: chapter.eles.map(function (field) {
+          if (!isPlainObject(field)) return field;
+          var definition = assign({}, field);
+          delete definition.TEXT;
+          delete definition.VALUE;
+          return definition;
+        }) });
+      }));
+    }
+    return schema(first) === schema(second);
+  }
+
+  function stillAuthorizedBaiyunRefill(owner, saved) {
     try {
       var capture = owner.authorized;
       var live = baiyunEditorOwner(owner);
-      if (!sameBaiyunDocument(capture.documentOwner, live)) return false;
+      var originalDocument = capture.documentOwner;
+      var sameSavedDocument = saved && live && originalDocument.station === live.station
+        && originalDocument.view === live.view && originalDocument.editor === live.editor
+        && originalDocument.templateId === live.templateId
+        && (originalDocument.recordId ? originalDocument.recordId === live.recordId : originalDocument.record === live.record);
+      if (!sameBaiyunDocument(originalDocument, live) && !sameSavedDocument) return false;
       // The five-field HIS getter rechecks current source and authorization without minting another request.
       var now = live.view.getPcieEmrSnapshot();
       var original = capture.patient.outpatientEmr;
-      return !!now && now.templateId === original.templateId && now.templateHtml === original.templateHtml
-        && now.templateDefinition === original.templateDefinition && Array.isArray(now.targetFieldIds)
-        && now.targetFieldIds.length === original.targetFieldIds.length
-        && original.targetFieldIds.every(function (id) { return now.targetFieldIds.indexOf(id) >= 0; })
-        && sameBaiyunDocument(live, baiyunEditorOwner(owner));
+      if (!now || now.templateId !== original.templateId || !Array.isArray(now.targetFieldIds)
+        || now.targetFieldIds.length !== original.targetFieldIds.length
+        || !original.targetFieldIds.every(function (id) { return now.targetFieldIds.indexOf(id) >= 0; })
+        || !sameBaiyunDocument(live, baiyunEditorOwner(owner))) return false;
+      if (saved) {
+        if (typeof now.templateHtml !== 'string' || !now.templateHtml.trim()
+          || !sameBaiyunTemplateDefinition(original.templateDefinition, now.templateDefinition)) return false;
+        capture.documentOwner = live;
+        capture.savedSources = { templateHtml: now.templateHtml, templateDefinition: now.templateDefinition };
+        return true;
+      }
+      var sources = capture.savedSources || original;
+      return now.templateHtml === sources.templateHtml && now.templateDefinition === sources.templateDefinition;
     } catch (_) { return false; }
+  }
+
+  function refreshSavedBaiyunRefillSources(owner, visitId, requestId, submittedAt) {
+    var pending = owner && owner.pendingWriteback;
+    if (!pending || owner.authorized !== pending.authorization || owner.visitId !== visitId
+      || pending.requestId !== requestId || (submittedAt !== undefined && pending.submittedAt !== submittedAt)) return;
+    owner.pendingWriteback = null;
+    stillAuthorizedBaiyunRefill(owner, true);
   }
 
   function hasNonEmptyOutpatientEmrFact(value, visited) {
@@ -627,14 +665,21 @@
     return true;
   }
 
+  // Set to the validator line that rejected the latest record, for the HIS console.
+  var lastOutpatientEmrRejection = '';
+
   function isCompleteOutpatientEmrConfirmedRecord(record, pending, voiceScope) {
+    function fail(rule) {
+      lastOutpatientEmrRejection = rule;
+      return false;
+    }
     var metadata = record.templateMetadata;
     var standaloneReferenceMessage = '等待 HIS 完成门诊模板参数回填并回执';
     var combinedReferenceMessage = '等待 HIS 完成动态模板及已选诊疗内容回写并回执';
     var isStandaloneResult = record.referenceMessage === standaloneReferenceMessage;
     var isCombinedResult = record.referenceMessage === combinedReferenceMessage;
     if (Object.prototype.hasOwnProperty.call(record, 'templateBindingSource')
-      && (record.templateBindingSource !== 'reception' || !isCombinedResult || !voiceScope)) return false;
+      && (record.templateBindingSource !== 'reception' || !isCombinedResult || !voiceScope)) return fail(637);
     if (
       !isExactNonEmptyString(record.consultationId)
       || !isExactNonEmptyString(record.visitId)
@@ -660,7 +705,7 @@
       || !Array.isArray(record.writebackScope.orderTypes)
       || !Array.isArray(record.orderList)
     ) {
-      return false;
+      return fail(663);
     }
     if (
       isStandaloneResult
@@ -670,15 +715,15 @@
         || record.orderList.length !== 0
       )
     ) {
-      return false;
+      return fail(673);
     }
     if (isCombinedResult) {
-      if (typeof record.writebackScope.includeDiagnosis !== 'boolean') return false;
+      if (typeof record.writebackScope.includeDiagnosis !== 'boolean') return fail(676);
       var seenScopeFields = Object.create(null);
       for (var scopeFieldIndex = 0; scopeFieldIndex < record.writebackScope.recordFields.length; scopeFieldIndex++) {
         var scopeField = record.writebackScope.recordFields[scopeFieldIndex];
         if (!includesOutpatientEmrValue(OUTPATIENT_EMR_RECORD_FIELDS, scopeField) || seenScopeFields[scopeField]) {
-          return false;
+          return fail(681);
         }
         seenScopeFields[scopeField] = true;
       }
@@ -686,7 +731,7 @@
       for (var orderTypeIndex = 0; orderTypeIndex < record.writebackScope.orderTypes.length; orderTypeIndex++) {
         var orderType = record.writebackScope.orderTypes[orderTypeIndex];
         if (!includesOutpatientEmrValue(OUTPATIENT_EMR_ORDER_TYPES, orderType) || seenOrderTypes[orderType]) {
-          return false;
+          return fail(689);
         }
         seenOrderTypes[orderType] = true;
       }
@@ -695,7 +740,7 @@
         || (!record.writebackScope.includeDiagnosis && record.diagList !== undefined)
         || (!record.writebackScope.orderTypes.length && record.orderList.length)
       ) {
-        return false;
+        return fail(698);
       }
     }
 
@@ -704,25 +749,25 @@
       !matchesOutpatientEmrPending(voiceScope, record)
       || metadata.templateName !== voiceScope.templateName
       || !valueKeys.every(function (id) { return voiceScope.targetFieldIds.indexOf(id) >= 0; })
-    )) return false;
-    if (valueKeys.length !== metadata.fields.length) return false;
+    )) return fail(707);
+    if (valueKeys.length !== metadata.fields.length) return fail(708);
     var bindings = record.emrFieldValues;
     if (bindings) {
       var bindingKeys = Object.keys(bindings);
-      if (isStandaloneResult && bindingKeys.length !== valueKeys.length) return false;
+      if (isStandaloneResult && bindingKeys.length !== valueKeys.length) return fail(712);
       if (isCombinedResult && voiceScope && bindingKeys.some(function (id) {
         return voiceScope.targetFieldIds.indexOf(id) >= 0 && valueKeys.indexOf(id) < 0;
-      })) return false;
+      })) return fail(715);
     }
-    if (pending && !valueKeys.every(function (id) { return pending.targetFieldIds.indexOf(id) >= 0; })) return false;
+    if (pending && !valueKeys.every(function (id) { return pending.targetFieldIds.indexOf(id) >= 0; })) return fail(717);
     var dictionaryFieldCount = 0;
     for (var i = 0; i < metadata.fields.length; i++) {
       var field = metadata.fields[i];
       if (!Object.prototype.hasOwnProperty.call(record.fieldValues, field.id)
-        || (bindings && !Object.prototype.hasOwnProperty.call(bindings, field.id))) return false;
+        || (bindings && !Object.prototype.hasOwnProperty.call(bindings, field.id))) return fail(722);
       if (!field.dictionaryItems.length) {
         if (Object.prototype.hasOwnProperty.call(record.dictionarySelections, field.id)
-          || (bindings && bindings[field.id] !== record.fieldValues[field.id])) return false;
+          || (bindings && bindings[field.id] !== record.fieldValues[field.id])) return fail(725);
         continue;
       }
 
@@ -735,7 +780,7 @@
         || (bindings && selection.value !== bindings[field.id])
         || selection.text !== record.fieldValues[field.id]
       ) {
-        return false;
+        return fail(738);
       }
       var matched = false;
       for (var itemIndex = 0; itemIndex < field.dictionaryItems.length; itemIndex++) {
@@ -745,9 +790,9 @@
           break;
         }
       }
-      if (!matched) return false;
+      if (!matched) return fail(748);
     }
-    if (Object.keys(record.dictionarySelections).length !== dictionaryFieldCount) return false;
+    if (Object.keys(record.dictionarySelections).length !== dictionaryFieldCount) return fail(750);
 
     var mappedRecordFields = Object.create(null);
     for (var metadataIndex = 0; metadataIndex < metadata.fields.length; metadataIndex++) {
@@ -766,7 +811,7 @@
         !isPlainObject(record.outpatientRecord)
         || record.outpatientRecord.schemaVersion !== 'outpatient-record.v1'
       ) {
-        return false;
+        return fail(769);
       }
       var combinedRecordKeys = Object.keys(record.outpatientRecord);
       for (var combinedKeyIndex = 0; combinedKeyIndex < combinedRecordKeys.length; combinedKeyIndex++) {
@@ -776,7 +821,7 @@
           !includesOutpatientEmrValue(combinedRecordFields, combinedKey)
           || typeof record.outpatientRecord[combinedKey] !== 'string'
         ) {
-          return false;
+          return fail(779);
         }
       }
       for (var combinedFieldIndex = 0; combinedFieldIndex < combinedRecordFields.length; combinedFieldIndex++) {
@@ -785,7 +830,7 @@
           combinedField !== 'menstrualHistory'
           && !Object.prototype.hasOwnProperty.call(record.outpatientRecord, combinedField)
         ) {
-          return false;
+          return fail(788);
         }
         if (!mappedRecordFields[combinedField]) continue;
         var combinedOwners = metadata.fields.filter(function (field) {
@@ -793,7 +838,7 @@
         });
         if (combinedOwners.length === 1 && combinedOwners[0].projectionMode === 'direct') {
           if (record.outpatientRecord[combinedField] !== record.fieldValues[combinedOwners[0].id]) {
-            return false;
+            return fail(796);
           }
           continue;
         }
@@ -807,15 +852,15 @@
           || record.outpatientRecord[combinedField]
             !== composeOutpatientEmrSectionValue(combinedOwners, record.fieldValues)
         ) {
-          return false;
+          return fail(810);
         }
       }
       return true;
     }
-    if (record.writebackScope.recordFields.length !== expectedRecordFields.length) return false;
+    if (record.writebackScope.recordFields.length !== expectedRecordFields.length) return fail(815);
     for (var scopeIndex = 0; scopeIndex < expectedRecordFields.length; scopeIndex++) {
       if (record.writebackScope.recordFields[scopeIndex] !== expectedRecordFields[scopeIndex]) {
-        return false;
+        return fail(818);
       }
     }
 
@@ -827,7 +872,7 @@
       || record.outpatientRecord.schemaVersion !== 'outpatient-record.v1'
       || Object.keys(record.outpatientRecord).length !== expectedRecordFields.length + 1
     ) {
-      return false;
+      return fail(830);
     }
     for (var recordIndex = 0; recordIndex < expectedRecordFields.length; recordIndex++) {
       var recordField = expectedRecordFields[recordIndex];
@@ -835,14 +880,14 @@
         !Object.prototype.hasOwnProperty.call(record.outpatientRecord, recordField)
         || typeof record.outpatientRecord[recordField] !== 'string'
       ) {
-        return false;
+        return fail(838);
       }
       var owners = metadata.fields.filter(function (field) {
         return field.recordField === recordField;
       });
       if (owners.length === 1 && owners[0].projectionMode === 'direct') {
         if (record.outpatientRecord[recordField] !== record.fieldValues[owners[0].id]) {
-          return false;
+          return fail(845);
         }
         continue;
       }
@@ -856,7 +901,7 @@
         || record.outpatientRecord[recordField]
           !== composeOutpatientEmrSectionValue(owners, record.fieldValues)
       ) {
-        return false;
+        return fail(859);
       }
     }
     return true;
@@ -1435,9 +1480,11 @@
     if (receptionScope && (receptionScope.patientId !== patientId || (explicitVisitId && receptionScope.visitId !== explicitVisitId))) {
       this._receptionTemplateScope = null;
     }
-    var bindingFirstTemplate = reopening && !this._voiceTemplateScope && !!(payload && payload.outpatientEmr);
+    var previousScope = this._voiceTemplateScope;
+    var nextScope = createPatientTemplateScope(payload);
+    var bindingFirstTemplate = reopening && nextScope && !previousScope;
     if (!reopening || bindingFirstTemplate) {
-      this._voiceTemplateScope = createPatientTemplateScope(payload);
+      this._voiceTemplateScope = nextScope;
       if (payload) {
         this._currentPatientId = getPatientId(payload);
         this._currentConsultationId = explicitVisitId || (this._refillReception && this._refillReception.visitId)
@@ -1464,8 +1511,8 @@
       return result;
     }).catch(function (error) {
       if ((!reopening || bindingFirstTemplate) && self._voiceSessionIdentity === startedSession) {
-        self._voiceSessionIdentity = bindingFirstTemplate ? previousSession : null;
-        self._voiceTemplateScope = null;
+        self._voiceSessionIdentity = reopening ? previousSession : null;
+        self._voiceTemplateScope = reopening ? previousScope : null;
       }
       throw error;
     });
@@ -1829,6 +1876,8 @@
    */
   MedHermes.prototype.sendFeedback = function (requestId, status, message, items) {
     var self = this;
+    var refillOwner = this._refillReception;
+    var submitted = refillOwner && refillOwner.pendingWriteback;
     var payload = {
       consultationId: this._lastEventConsultationId || this._currentConsultationId || this._currentPatientId || '',
       requestId: requestId,
@@ -1851,6 +1900,10 @@
       payload
     )
       .then(function (result) {
+        if (status === 'success' && result && result.status === 'success' && submitted
+          && self._refillReception === refillOwner && refillOwner.pendingWriteback === submitted) {
+          refreshSavedBaiyunRefillSources(refillOwner, payload.consultationId, requestId, submitted.submittedAt);
+        }
         self._resumeEventChannelIfNeeded();
         return result;
       });
@@ -2465,6 +2518,14 @@
         .catch(function () { console.warn('[MedHermes] Failed to acknowledge changed refill document'); });
     }
     if (!malformedOutpatientEvent) {
+      if (owner && owner.authorized && voiceScope && isOutpatientEmrConfirmedRecord(record) && combinedResult
+        && voiceScope.visitId === owner.visitId && voiceScope.templateId === owner.authorized.patient.outpatientEmr.templateId) {
+        owner.pendingWriteback = { requestId: record.requestId, submittedAt: record.timestamp, authorization: owner.authorized };
+      }
+      if (resultType === 'reference-feedback' && record.resultType === 'reference-feedback'
+        && record.emrType === 'outpatient-emr' && record.referenceStatus === 'success') {
+        refreshSavedBaiyunRefillSources(owner, consultationId, record.requestId, record.timestamp);
+      }
       if (resultType === 'cancelled') {
         if (roundRelease && releasedVoice) {
           this._releasedVoiceRequests.push({ visitId: consultationId, requestId: releasedVoice });
@@ -2485,6 +2546,21 @@
     this._resolvePendingOutpatientEmrRequests(record);
     this._rejectCancelledOutpatientEmrRequests(record);
     if (malformedOutpatientEvent) {
+      // The HIS console (installHook.js) shows which rule rejected the record.
+      var rejectedRecord = isOutpatientEmrConfirmedRecord(record) ? record : null;
+      var rejectionSummary = { rule: lastOutpatientEmrRejection || 'binding', pending: !!expected, voiceScope: !!voiceScope };
+      try {
+        rejectionSummary.requestId = rejectedRecord.requestId;
+        rejectionSummary.consultationId = rejectedRecord.consultationId;
+        rejectionSummary.referenceMessage = rejectedRecord.referenceMessage;
+        rejectionSummary.scope = rejectedRecord.writebackScope.recordFields;
+        rejectionSummary.fieldIds = rejectedRecord.templateMetadata.fields.map(function (field) { return field.id; });
+        rejectionSummary.valueIds = Object.keys(rejectedRecord.fieldValues);
+        rejectionSummary.bindingIds = rejectedRecord.emrFieldValues ? Object.keys(rejectedRecord.emrFieldValues) : [];
+      } catch (summaryError) {
+        rejectionSummary.summary = 'record too incomplete to describe';
+      }
+      console.warn('[MedHermes] INVALID_OUTPATIENT_EMR_RESULT', JSON.stringify(rejectionSummary));
       var protocolError = new Error(
         'INVALID_OUTPATIENT_EMR_RESULT: 门诊模板回参不符合当前协议'
       );

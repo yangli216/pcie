@@ -12,6 +12,7 @@ interface VoiceConsultationEntryOptions {
   currentView: Ref<ViewType>;
   isWorking: Ref<boolean>;
   hasActiveVoiceResult: () => boolean;
+  isVoiceResultVisible?: () => boolean;
   ensureReceptionContext: (payload: SessionAssistPayload | null) => Promise<boolean>;
   mergeCurrentPatient: (payload: SessionAssistPayload | null) => void;
   prepareVoiceOutpatientEmr?: (payload: unknown) => boolean | Promise<boolean>;
@@ -57,7 +58,8 @@ export function useVoiceConsultationEntryController(options: VoiceConsultationEn
       await options.refreshVoiceOutpatientEmr?.();
     } else if (options.hasActiveVoiceResult()) {
       trackVoiceConsultationEntry({ patient: options.currentPatient.value, payload });
-      if (!options.isWorking.value || options.currentView.value !== 'voice-consultation') {
+      if (!options.isWorking.value || options.currentView.value !== 'voice-consultation'
+        || options.isVoiceResultVisible?.() === false) {
         await options.openVoiceConsultation();
       }
     }

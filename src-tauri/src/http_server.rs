@@ -7,6 +7,7 @@ use std::io;
 use std::time::Instant;
 use tauri::{Emitter, Manager};
 
+use crate::consultation_events::FeedbackError;
 use crate::refill_templates::{LookupOutcome, ReplyStatus, Subscription};
 use uuid::Uuid;
 use crate::{
@@ -394,10 +395,11 @@ fn queued_events_after(
     after_event_id: Option<&str>,
     include_latest_without_cursor: bool,
 ) -> Vec<ConsultationResult> {
-    let Ok(event_queue) = state.event_queue.lock() else {
+    let Ok(events) = state.events.lock() else {
         return Vec::new();
     };
 
+    let event_queue = events.history();
     if event_queue.is_empty() {
         return Vec::new();
     }
@@ -814,8 +816,8 @@ fn prepare_start_voice_context(
     if !same_encounter {
         state.refill_templates.revoke();
     }
-    let cancelled = state.last_result.lock().map_err(|error| error.to_string())?
-        .as_ref().is_some_and(|result| result.record["resultType"] == "cancelled");
+    let cancelled = state.events.lock().map_err(|error| error.to_string())?
+        .history().back().is_some_and(|result| result.record["resultType"] == "cancelled");
     // Reopening an unfinished encounter must not erase a pending HIS writeback.
     if !same_encounter || cancelled {
         clear_consultation_events(state)?;
@@ -1742,10 +1744,10 @@ fn has_matching_record_confirmed(
     consultation_id: &str,
     request_id: &str,
 ) -> bool {
-    let Ok(events) = state.event_queue.lock() else {
+    let Ok(events) = state.events.lock() else {
         return true;
     };
-    events.iter().any(|event| {
+    events.history().iter().any(|event| {
         event.consultation_id == consultation_id
             && event
                 .record
@@ -2366,374 +2368,26 @@ async fn reference_feedback(
         .unwrap()
         .as_millis() as u64;
 
-    let (base_record_map, existing_result_type, existing_reference_type) = {
-        let last_result = state.last_result.lock().unwrap();
-        let Some(existing_result) = last_result.as_ref() else {
-            let response_body = serde_json::json!({
-                "status": "error",
-                "code": "REFERENCE_REQUEST_MISMATCH",
-                "message": "No matching pending reference request for current consultation result",
-                "traceId": trace_id
+    let accepted = state.events.lock()
+        .map_err(|_| FeedbackError::Unavailable)
+        .and_then(|mut events| events.accept_feedback(&request, timestamp));
+    let feedback_payload = match accepted {
+        Ok(payload) => payload,
+        Err(error) => {
+            let (status, code, message) = error.response();
+            let body = serde_json::json!({
+                "status": "error", "code": code, "message": message, "traceId": trace_id,
             });
             record_bridge_log(
-                &app_handle,
-                response_body["traceId"].as_str().unwrap_or_default(),
-                "consultation.referenceFeedback",
-                "POST",
-                "/api/consultation/reference-feedback",
-                "error",
-                409,
-                started_at,
-                Some(request_summary.clone()),
-                Some(response_body.clone()),
-                None,
-                Some(request.consultation_id.clone()),
-                Some(request.request_id.clone()),
-                Some(
-                    "No matching pending reference request for current consultation result"
-                        .to_string(),
-                ),
+                &app_handle, &trace_id, "consultation.referenceFeedback", "POST",
+                "/api/consultation/reference-feedback", "error", status.as_u16(), started_at,
+                Some(request_summary), Some(body.clone()), None,
+                Some(request.consultation_id), Some(request.request_id), Some(message.to_string()),
             );
-            return HttpResponse::Conflict().json(response_body);
-        };
-
-        if existing_result.consultation_id != request.consultation_id {
-            let response_body = serde_json::json!({
-                "status": "error",
-                "code": "REFERENCE_REQUEST_MISMATCH",
-                "message": "No matching pending reference request for current consultation result",
-                "traceId": trace_id
-            });
-            record_bridge_log(
-                &app_handle,
-                response_body["traceId"].as_str().unwrap_or_default(),
-                "consultation.referenceFeedback",
-                "POST",
-                "/api/consultation/reference-feedback",
-                "error",
-                409,
-                started_at,
-                Some(request_summary.clone()),
-                Some(response_body.clone()),
-                None,
-                Some(request.consultation_id.clone()),
-                Some(request.request_id.clone()),
-                Some(
-                    "No matching pending reference request for current consultation result"
-                        .to_string(),
-                ),
-            );
-            return HttpResponse::Conflict().json(response_body);
-        }
-
-        let Some(record_map) = existing_result.record.as_object().cloned() else {
-            let response_body = serde_json::json!({
-                "status": "error",
-                "code": "REFERENCE_REQUEST_MISMATCH",
-                "message": "No matching pending reference request for current consultation result",
-                "traceId": trace_id
-            });
-            record_bridge_log(
-                &app_handle,
-                response_body["traceId"].as_str().unwrap_or_default(),
-                "consultation.referenceFeedback",
-                "POST",
-                "/api/consultation/reference-feedback",
-                "error",
-                409,
-                started_at,
-                Some(request_summary.clone()),
-                Some(response_body.clone()),
-                None,
-                Some(request.consultation_id.clone()),
-                Some(request.request_id.clone()),
-                Some(
-                    "No matching pending reference request for current consultation result"
-                        .to_string(),
-                ),
-            );
-            return HttpResponse::Conflict().json(response_body);
-        };
-
-        let existing_request_id = record_map
-            .get("requestId")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let existing_result_type = record_map
-            .get("resultType")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let existing_reference_type = record_map
-            .get("referenceType")
-            .or_else(|| record_map.get("action"))
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
-
-        if existing_request_id != request.request_id
-            || (existing_result_type != "reference-request"
-                && existing_result_type != "record-confirmed")
-        {
-            let response_body = serde_json::json!({
-                "status": "error",
-                "code": "REFERENCE_REQUEST_MISMATCH",
-                "message": "No matching pending reference request for current consultation result",
-                "traceId": trace_id
-            });
-            record_bridge_log(
-                &app_handle,
-                response_body["traceId"].as_str().unwrap_or_default(),
-                "consultation.referenceFeedback",
-                "POST",
-                "/api/consultation/reference-feedback",
-                "error",
-                409,
-                started_at,
-                Some(request_summary.clone()),
-                Some(response_body.clone()),
-                None,
-                Some(request.consultation_id.clone()),
-                Some(request.request_id.clone()),
-                Some(
-                    "No matching pending reference request for current consultation result"
-                        .to_string(),
-                ),
-            );
-            return HttpResponse::Conflict().json(response_body);
-        }
-
-        (
-            record_map.clone(),
-            existing_result_type,
-            existing_reference_type,
-        )
-    };
-
-    let resolved_reference_type = match (&request.reference_type, &request.action) {
-        (Some(reference_type), Some(action)) if reference_type != action => {
-            let response_body = serde_json::json!({
-                "status": "error",
-                "code": "INVALID_REFERENCE_TYPE",
-                "message": "referenceType and action must match when both are provided",
-                "traceId": trace_id
-            });
-            record_bridge_log(
-                &app_handle,
-                response_body["traceId"].as_str().unwrap_or_default(),
-                "consultation.referenceFeedback",
-                "POST",
-                "/api/consultation/reference-feedback",
-                "error",
-                400,
-                started_at,
-                Some(request_summary.clone()),
-                Some(response_body.clone()),
-                None,
-                Some(request.consultation_id.clone()),
-                Some(request.request_id.clone()),
-                Some("referenceType and action must match when both are provided".to_string()),
-            );
-            return HttpResponse::BadRequest().json(response_body);
-        }
-        (Some(reference_type), _) => reference_type.clone(),
-        (_, Some(action)) => action.clone(),
-        _ if existing_result_type == "record-confirmed" => "batch".to_string(),
-        _ => {
-            let response_body = serde_json::json!({
-                "status": "error",
-                "code": "INVALID_REFERENCE_TYPE",
-                "message": "referenceType or action is required",
-                "traceId": trace_id
-            });
-            record_bridge_log(
-                &app_handle,
-                response_body["traceId"].as_str().unwrap_or_default(),
-                "consultation.referenceFeedback",
-                "POST",
-                "/api/consultation/reference-feedback",
-                "error",
-                400,
-                started_at,
-                Some(request_summary.clone()),
-                Some(response_body.clone()),
-                None,
-                Some(request.consultation_id.clone()),
-                Some(request.request_id.clone()),
-                Some("referenceType or action is required".to_string()),
-            );
-            return HttpResponse::BadRequest().json(response_body);
+            return HttpResponse::build(status).json(body);
         }
     };
-
-    if existing_result_type == "record-confirmed" && resolved_reference_type != "batch" {
-        let response_body = serde_json::json!({
-            "status": "error",
-            "code": "INVALID_REFERENCE_TYPE",
-            "message": "record-confirmed feedback only supports batch referenceType",
-            "traceId": trace_id
-        });
-        record_bridge_log(
-            &app_handle,
-            response_body["traceId"].as_str().unwrap_or_default(),
-            "consultation.referenceFeedback",
-            "POST",
-            "/api/consultation/reference-feedback",
-            "error",
-            400,
-            started_at,
-            Some(request_summary.clone()),
-            Some(response_body.clone()),
-            None,
-            Some(request.consultation_id.clone()),
-            Some(request.request_id.clone()),
-            Some("record-confirmed feedback only supports batch referenceType".to_string()),
-        );
-        return HttpResponse::BadRequest().json(response_body);
-    }
-
-    if existing_result_type == "reference-request"
-        && existing_reference_type != resolved_reference_type
-    {
-        let response_body = serde_json::json!({
-            "status": "error",
-            "code": "REFERENCE_REQUEST_MISMATCH",
-            "message": "No matching pending reference request for current consultation result",
-            "traceId": trace_id
-        });
-        record_bridge_log(
-            &app_handle,
-            response_body["traceId"].as_str().unwrap_or_default(),
-            "consultation.referenceFeedback",
-            "POST",
-            "/api/consultation/reference-feedback",
-            "error",
-            409,
-            started_at,
-            Some(request_summary.clone()),
-            Some(response_body.clone()),
-            None,
-            Some(request.consultation_id.clone()),
-            Some(request.request_id.clone()),
-            Some(
-                "No matching pending reference request for current consultation result".to_string(),
-            ),
-        );
-        return HttpResponse::Conflict().json(response_body);
-    }
-
-    println!(
-        "Received consultation reference feedback: consultation={}, request={}, resultType={}, referenceType={}, status={}",
-        request.consultation_id, request.request_id, existing_result_type, resolved_reference_type, request.status
-    );
-
-    let recognizable_items = if request.status == "pending" {
-        serde_json::to_value(&request.items).unwrap_or_else(|_| serde_json::json!([]))
-    } else {
-        serde_json::Value::Null
-    };
-    let feedback_payload = serde_json::json!({
-        "consultationId": request.consultation_id.clone(),
-        "requestId": request.request_id.clone(),
-        "referenceType": resolved_reference_type.clone(),
-        "action": resolved_reference_type.clone(),
-        "status": request.status.clone(),
-        "message": request.message.clone(),
-        "items": request.items.clone(),
-        "recognizableItems": recognizable_items,
-        "timestamp": timestamp
-    });
-
-    let merged_result = {
-        let mut record_map = base_record_map;
-
-        record_map.insert(
-            "resultType".to_string(),
-            serde_json::Value::String("reference-feedback".to_string()),
-        );
-        record_map.insert(
-            "requestId".to_string(),
-            serde_json::Value::String(
-                feedback_payload["requestId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-        );
-        record_map.insert(
-            "referenceType".to_string(),
-            serde_json::Value::String(
-                feedback_payload["referenceType"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-        );
-        record_map.insert(
-            "action".to_string(),
-            serde_json::Value::String(
-                feedback_payload["action"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-        );
-        record_map.insert(
-            "referenceStatus".to_string(),
-            serde_json::Value::String(
-                feedback_payload["status"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-        );
-        if !feedback_payload["items"].is_null() {
-            record_map.insert(
-                "referenceItems".to_string(),
-                feedback_payload["items"].clone(),
-            );
-        }
-        if !feedback_payload["recognizableItems"].is_null() {
-            record_map.insert(
-                "recognizableItems".to_string(),
-                feedback_payload["recognizableItems"].clone(),
-            );
-        } else {
-            record_map.remove("recognizableItems");
-        }
-        if let Some(message) = feedback_payload["message"].as_str() {
-            record_map.insert(
-                "referenceMessage".to_string(),
-                serde_json::Value::String(message.to_string()),
-            );
-        } else {
-            record_map.remove("referenceMessage");
-        }
-
-        let result = ConsultationResult {
-            status: Some(
-                match feedback_payload["status"].as_str().unwrap_or_default() {
-                    "pending" => "pending",
-                    "cancelled" => "cancelled",
-                    "failed" => "failed",
-                    _ => "success",
-                }
-                .to_string(),
-            ),
-            consultation_id: feedback_payload["consultationId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            timestamp,
-            record: serde_json::Value::Object(record_map),
-        };
-        result
-    };
-    if let Err(error) = append_consultation_event(state.get_ref(), merged_result.clone()) {
-        eprintln!("Failed to append reference feedback event: {}", error);
-    }
-
+    let _ = state.result_tx.send(());
     if let Some(window) = app_handle.get_webview_window("main") {
         if let Err(e) = window.emit("consultation-reference-feedback", &feedback_payload) {
             eprintln!("Failed to emit reference feedback event: {}", e);
@@ -2742,10 +2396,10 @@ async fn reference_feedback(
 
     let response_body = serde_json::json!({
         "status": "success",
-        "consultationId": merged_result.consultation_id,
+        "consultationId": request.consultation_id,
         "requestId": feedback_payload["requestId"],
         "referenceType": feedback_payload["referenceType"],
-        "timestamp": timestamp,
+        "timestamp": feedback_payload["timestamp"],
         "traceId": trace_id
     });
     record_bridge_log(
@@ -2765,7 +2419,7 @@ async fn reference_feedback(
         Some(request_summary),
         Some(response_body.clone()),
         None,
-        Some(merged_result.consultation_id),
+        Some(request.consultation_id),
         feedback_payload["requestId"].as_str().map(str::to_string),
         None,
     );
@@ -3104,13 +2758,11 @@ mod tests {
     use super::*;
 
     fn start_voice_test_state() -> SharedAppState {
-        use std::collections::VecDeque;
         use std::sync::{Arc, Mutex};
         let (result_tx, _) = tokio::sync::broadcast::channel(16);
         let state = Arc::new(crate::AppState {
             current_consultation: Mutex::new(Some(debug_complete_patient())),
-            last_result: Mutex::new(None),
-            event_queue: Mutex::new(VecDeque::new()),
+            events: Mutex::default(),
             refill_templates: Default::default(),
             browser_context: Mutex::new(None),
             result_tx,
@@ -3135,13 +2787,13 @@ mod tests {
         patient.id_vis = None;
         let error = prepare_received_patient_context(&state, &patient, false, "receive-trace").unwrap_err();
         assert_eq!(error.as_response_error().status_code(), 400);
-        assert_eq!(state.event_queue.lock().unwrap().len(), 1);
+        assert_eq!(state.events.lock().unwrap().history().len(), 1);
         assert_eq!(state.current_consultation.lock().unwrap().as_ref().unwrap()
             .extra["outpatientEmr"]["requestId"], "request-1");
 
         patient.id_vis = Some("visit-2".into());
         prepare_received_patient_context(&state, &patient, false, "receive-trace").unwrap();
-        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert!(state.events.lock().unwrap().history().is_empty());
         assert_eq!(state.current_consultation.lock().unwrap().as_ref().unwrap()
             .extra["outpatientEmr"], patient.extra["outpatientEmr"]);
 
@@ -3159,7 +2811,7 @@ mod tests {
         let mut ws = state.result_tx.subscribe();
         assert_eq!(stop_current_consultation(&state).unwrap(), None);
         assert!(!crate::cancel_pending_for_current_reception(&state).unwrap());
-        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert!(state.events.lock().unwrap().history().is_empty());
         assert!(matches!(ws.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
     }
 
@@ -3173,23 +2825,23 @@ mod tests {
         assert_eq!(stop_current_consultation(&state).unwrap(), Some(patient.id_pi.clone()));
         assert!(ws.try_recv().is_ok());
         assert!(state.refill_templates.subscribe(first).is_none());
-        let event = state.event_queue.lock().unwrap().back().unwrap().clone();
+        let event = state.events.lock().unwrap().history().back().unwrap().clone();
         assert_eq!(event.record["stoppedRefillReceptionTraceId"], "public-first");
         assert!(!serde_json::to_string(&event).unwrap().contains(&first.to_string()));
         assert!(state.current_consultation.lock().unwrap().is_none());
 
         let second = prepare_received_patient_context(&state, &patient, true, "public-second").unwrap().unwrap();
         assert_ne!(first, second);
-        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert!(state.events.lock().unwrap().history().is_empty());
         assert_eq!(stop_current_consultation(&state).unwrap(), Some(patient.id_pi.clone()));
-        assert_eq!(state.event_queue.lock().unwrap().back().unwrap().record["stoppedRefillReceptionTraceId"], "public-second");
+        assert_eq!(state.events.lock().unwrap().history().back().unwrap().record["stoppedRefillReceptionTraceId"], "public-second");
 
         prepare_received_patient_context(&state, &patient, false, "unused-trace").unwrap();
         assert!(crate::cancel_pending_for_current_reception(&state).unwrap());
         assert!(!crate::cancel_pending_for_current_reception(&state).unwrap());
         assert_eq!(stop_current_consultation(&state).unwrap(), Some(patient.id_pi));
-        let events = state.event_queue.lock().unwrap();
-        assert_eq!(events.back().unwrap().record.get("stoppedRefillReceptionTraceId"), Some(&serde_json::Value::Null));
+        let events = state.events.lock().unwrap();
+        assert_eq!(events.history().back().unwrap().record.get("stoppedRefillReceptionTraceId"), Some(&serde_json::Value::Null));
     }
 
     #[actix_web::test]
@@ -3227,7 +2879,7 @@ mod tests {
             else if template.is_null() { assert!(matches!(result, Ok(LookupOutcome::Empty))); }
             else { assert!(matches!(result, Ok(LookupOutcome::Received(value)) if value == template)); }
         }
-        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert!(state.events.lock().unwrap().history().is_empty());
         prepare_start_voice_context(&state, Some(&patient)).unwrap();
         assert!(state.refill_templates.subscribe(id).is_some());
         patient.id_vis = None;
@@ -3260,7 +2912,7 @@ mod tests {
             assert_eq!(state.refill_templates.reply(id, old, Ok(Some(template.clone()))), ReplyStatus::Stale);
         });
         assert!(matches!(released, Ok(LookupOutcome::Inactive)));
-        let event = state.event_queue.lock().unwrap().back().unwrap().clone();
+        let event = state.events.lock().unwrap().history().back().unwrap().clone();
         assert_eq!(event.record["releasedRefillReceptionTraceId"], "first-trace");
         assert_eq!(event.record["releasedRefillLookupSequence"], 1);
         assert!(!event.record.to_string().contains(&id.to_string()));
@@ -3272,7 +2924,7 @@ mod tests {
         assert!(matches!(next, Ok(LookupOutcome::Received(value)) if value == template));
         let replacement = prepare_received_patient_context(&state, &reception, true, "new-trace").unwrap().unwrap();
         crate::publish_completed_result(&state, discard(), Some(id)).unwrap();
-        assert!(state.event_queue.lock().unwrap().is_empty());
+        assert!(state.events.lock().unwrap().history().is_empty());
         assert!(state.refill_templates.subscribe(id).is_none());
         assert!(state.refill_templates.subscribe(replacement).is_some());
         let mut next_visit = full;
@@ -3289,13 +2941,14 @@ mod tests {
         })).unwrap();
         for incoming in [Some(debug_complete_patient()), None, Some(patient_only)] {
             prepare_start_voice_context(&state, incoming.as_ref()).unwrap();
-            let last = state.last_result.lock().unwrap();
-            let result = last.as_ref().unwrap();
+            let events = state.events.lock().unwrap();
+            let result = events.history().back().unwrap();
             assert_eq!(result.consultation_id, "visit-1");
             assert_eq!(result.record["requestId"], "request-1");
             assert_eq!(result.record["referenceStatus"], "pending");
             assert_eq!(result.record["chiefComplaint"], "合成病历中间产物");
-            assert_eq!(state.event_queue.lock().unwrap().len(), 1);
+            assert_eq!(events.history().len(), 1);
+            drop(events);
             assert_eq!(state.current_consultation.lock().unwrap().as_ref().unwrap().id_vis.as_deref(), Some("visit-1"));
         }
     }
@@ -3310,13 +2963,15 @@ mod tests {
                 "visit" => incoming.id_vis = Some("visit-2".to_string()),
                 "stopped" => *state.current_consultation.lock().unwrap() = None,
                 "cancelled" => {
-                    state.last_result.lock().unwrap().as_mut().unwrap().record["resultType"] = "cancelled".into();
+                    append_consultation_event(&state, ConsultationResult {
+                        consultation_id: "visit-1".into(), timestamp: 124, status: Some("cancelled".into()),
+                        record: serde_json::json!({"resultType": "cancelled"}),
+                    }).unwrap();
                 },
                 _ => unreachable!(),
             }
             prepare_start_voice_context(&state, Some(&incoming)).unwrap();
-            assert!(state.last_result.lock().unwrap().is_none(), "{change}");
-            assert!(state.event_queue.lock().unwrap().is_empty(), "{change}");
+            assert!(state.events.lock().unwrap().history().is_empty(), "{change}");
             assert_eq!(state.current_consultation.lock().unwrap().as_ref().unwrap().id_pi, incoming.id_pi);
         }
     }

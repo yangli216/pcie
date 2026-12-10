@@ -204,6 +204,12 @@ function resolveTopic(field: OutpatientEmrTemplateField): OutpatientEmrFieldTopi
   return byName ? byName[1] : 'generic';
 }
 
+export function isOutpatientEmrPastHistoryPresenceFlag(field: OutpatientEmrTemplateField): boolean {
+  return isOutpatientEmrPresenceDictionary(field)
+    && (field.recordField === 'pastMedicalHistory' || resolveTopic(field) === 'past-history'
+      || [field.articleName, field.articleDefinitionName].some(name => /^既往(?:病)?史$/u.test(compact(name))));
+}
+
 // A detail field only counts as a flag supplement when the same section holds a
 // presence flag with the same stem (e.g. 过敏史补充 ↔ 过敏史标志), so free-text
 // supplements such as 医嘱其他补充 stay narrative.

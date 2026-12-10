@@ -268,7 +268,10 @@ async function mountResult(
     diagnoses?: ClinicalResultInput['diagnoses'];
   } = {},
 ): Promise<ReturnType<typeof vi.fn>> {
-  const generated = buildOutpatientRecord({ chiefComplaint: '咳嗽3天', historyOfPresentIllness: '受凉后咳嗽3天，无发热。', ...options.record });
+  const generated = {
+    ...buildOutpatientRecord({ chiefComplaint: '咳嗽3天', historyOfPresentIllness: '受凉后咳嗽3天，无发热。', ...options.record }),
+    pastMedicalHistory: options.record?.pastMedicalHistory ?? '',
+  };
   const intent: ClinicalResultInput = {
     ...generated, allergyHistory: '', currentMedicationHistory: '', symptoms: ['咳嗽'], negativeSymptoms: ['发热'],
     diagnoses: options.diagnoses ?? [{ name: '急性上呼吸道感染', code: 'J06.900', matchedItem: { id: 'SYN-DX', name: '急性上呼吸道感染', code: 'J06.900' } }],
@@ -1672,7 +1675,7 @@ describe('voice result with an HIS outpatient template', () => {
     expect(closed).not.toHaveBeenCalled();
     await feedback(payload.requestId);
     await feedback(payload.requestId);
-    expect(closed).toHaveBeenCalledExactlyOnceWith();
+    expect(closed).toHaveBeenCalledExactlyOnceWith('SYN-VOICE-TPL-ROUND');
   });
 
   it('renders the current source chapters for a female patient when a restored result lacks a chapter document', async () => {
@@ -1890,7 +1893,7 @@ describe('voice result with an HIS outpatient template', () => {
     expect(host.model).not.toHaveBeenCalled();
   });
 
-  it('writes only the history dictionary default that the doctor explicitly adopts', async () => {
+  it('writes unmentioned past-history presence flags as ordinary 无 values without per-item adoption', async () => {
     const context = templateContext();
     Object.assign(context.template, {
       templateHtml: internalMedicineHtml, templateDefinition: internalMedicineDefinition,
@@ -1906,32 +1909,29 @@ describe('voice result with an HIS outpatient template', () => {
     const row = [...container.querySelectorAll<HTMLButtonElement>('.writeback-scope-check-row.is-field')]
       .find(button => button.textContent?.includes('既往史'))!;
     await vi.waitFor(() => {
-      expect(defaults()).toHaveLength(2);
-      expect(row.disabled).toBe(true);
-      expect(submit().disabled).toBe(true);
-    });
-    for (const id of ids) expect(group.querySelector<HTMLSelectElement>(`select[aria-label="${id}"]`)?.value).toBe('无');
-    const hepatitis = group.querySelector('[data-outpatient-emr-field-id="肝炎史标志"]')!;
-    (hepatitis.nextElementSibling as HTMLButtonElement).click();
-    await vi.waitFor(() => {
-      expect(defaults()).toHaveLength(1);
-      expect(defaults()[0].previousElementSibling?.getAttribute('data-outpatient-emr-field-id')).toBe('结核史标志');
+      expect(defaults()).toHaveLength(0);
       expect(row.disabled).toBe(false);
       expect(container.textContent).not.toMatch(/可回写 \d+\/\d+ 项模板字段/);
     });
+    for (const id of ids) expect(group.querySelector<HTMLSelectElement>(`select[aria-label="${id}"]`)?.value).toBe('无');
     if (row.getAttribute('aria-checked') !== 'true') row.click();
     await vi.waitFor(() => expect(submit().disabled).toBe(false));
     submit().click();
     await vi.waitFor(() => expect(host.received).toHaveLength(1));
     const payload = host.received[0];
-    expect(payload.fieldValues).toEqual({ 肝炎史标志: '无' });
-    expect(payload.dictionarySelections).toEqual({ 肝炎史标志: { value: '0', text: '无' } });
+    expect(payload.fieldValues).toEqual({ 肝炎史标志: '无', 结核史标志: '无' });
+    expect(payload.dictionarySelections).toEqual({
+      肝炎史标志: { value: '0', text: '无' }, 结核史标志: { value: '0', text: '无' },
+    });
     expect(payload.emrFieldValues.肝炎史标志).toBe('0');
-    expect(payload.emrFieldValues).not.toHaveProperty('结核史标志');
-    expect(payload.templateMetadata.fields.map((field: { id: string }) => field.id)).toEqual(['肝炎史标志']);
+    expect(payload.emrFieldValues.结核史标志).toBe('0');
   });
 
-  it.each(['text', 'select'] as const)('uses only current %s controls after the administrator includes historical fields', async layout => {
+  it.each([
+    { layout: 'text', channel: 'voice' },
+    { layout: 'select', channel: 'voice' },
+    { layout: 'select', channel: 'chronic-refill' },
+  ] as const)('uses only current $layout controls for $channel after the administrator includes historical fields', async ({ layout, channel }) => {
     const terms = ['类似发病史', '乙肝', '结核', '肺炎史', '哮喘史', '过敏性鼻炎史', '手术史、创伤史', '输血史', '药物过敏史'];
     const ids = terms.map((_, index) => '有无' + (index + 1));
     const dictionary = [{ TEXT: '有', VALUE: '1' }, { TEXT: '无', VALUE: '2' }];
@@ -1972,6 +1972,36 @@ describe('voice result with an HIS outpatient template', () => {
     expect(prepared.chapters[0].fields.map(slot => slot.field.id)).toEqual(source.targetFieldIds);
     expect(prepared.fieldRules).toContain('人工维护：' + (layout === 'text' ? '既往史全文' : '乙肝'));
     const fieldValues = layout === 'text' ? { 既往史全文: '合成既往史' } : Object.fromEntries(ids.map(id => [id, null]));
+    if (channel === 'chronic-refill') {
+      const patient = syntheticVoicePatient(context.visitId, '男');
+      const record = {
+        ...buildOutpatientRecord({ chiefComplaint: '高血压复诊配药', historyOfPresentIllness: '本次复诊配药。' }),
+        pastMedicalHistory: '有药物过敏史。',
+      };
+      const intent = chronicRefillIntent(record);
+      intent.generation = { ...intent.generation!, status: 'complete' };
+      host.model.mockResolvedValueOnce(JSON.stringify(fieldValues));
+      await mountResultView(() => h(VoiceConsultationNew, {
+        initialPatientData: patient, intentResult: intent, intentSource: 'llm', channel,
+        consultationRoundId: 'SYN-REFILL-PAST-FLAGS', voiceOutpatientEmrContext: context,
+      }));
+      const expectedText = terms.map((term, index) => (index === 8 ? '有' : '无') + term).join('，');
+      await vi.waitFor(() => expect(recordText('既往史')).toBe(expectedText));
+      const section = await openSectionEditor('既往史');
+      expect(section.querySelector('[data-outpatient-emr-field-id="有无1"]')?.getAttribute('data-outpatient-emr-source'))
+        .toBe('unmentioned-default');
+      const cleared = section.querySelector<HTMLSelectElement>('select[aria-label="结核"]')!;
+      cleared.value = '';
+      cleared.dispatchEvent(new Event('change', { bubbles: true }));
+      await vi.waitFor(() => expect(recordText('既往史')).not.toContain('结核'));
+      await vi.waitFor(() => expect(submit().disabled).toBe(false));
+      submit().click();
+      await vi.waitFor(() => expect(host.received).toHaveLength(1));
+      expect(host.received[0].emrFieldValues).toMatchObject({ 有无1: '2', 有无9: '1' });
+      expect(host.received[0].emrFieldValues).not.toHaveProperty('有无3');
+      expect(host.model).toHaveBeenCalledOnce();
+      return;
+    }
     await mountResult(context, ref(true), ref(false), [], undefined, '男', [], {
       fieldValues, diagnoses: [], chapters: [{ chapterId: 'past', title: '既往史', fieldIds: source.targetFieldIds }],
     });
@@ -1983,20 +2013,21 @@ describe('voice result with an HIS outpatient template', () => {
     const section = await openSectionEditor('既往史');
     const selects = [...section.querySelectorAll('select')];
     expect(selects.map(el => el.getAttribute('aria-label'))).toEqual(terms);
-    expect(section.querySelectorAll('button')).toHaveLength(9);
-    expect(submit().disabled).toBe(true);
+    expect(section.querySelectorAll('button')).toHaveLength(0);
     const allergy = selects[8];
     expect(allergy.getAttribute('aria-label')).toBe('药物过敏史');
     allergy.value = '有';
     allergy.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(recordText('既往史'))
+      .toBe(terms.map((term, index) => (index === 8 ? '有' : '无') + term).join('，')));
     await vi.waitFor(() => expect(submit().disabled).toBe(false));
     submit().click();
     await vi.waitFor(() => expect(host.received).toHaveLength(1));
-    expect(host.received[0].fieldValues).toEqual({ 有无9: '有' });
-    expect(host.received[0].dictionarySelections).toEqual({ 有无9: { value: '1', text: '有' } });
-    expect(host.received[0].emrFieldValues).toMatchObject({ 有无9: '1' });
-    expect(host.received[0].emrFieldValues).not.toHaveProperty('有无1');
-    expect(host.received[0].emrFieldValues).not.toHaveProperty('有无3');
+    expect(host.received[0].fieldValues).toEqual({
+      ...Object.fromEntries(ids.slice(0, 8).map(id => [id, '无'])), 有无9: '有',
+    });
+    expect(host.received[0].dictionarySelections.有无9).toEqual({ value: '1', text: '有' });
+    expect(host.received[0].emrFieldValues).toMatchObject({ 有无1: '2', 有无9: '1' });
     expect(host.model).not.toHaveBeenCalled();
   });
 

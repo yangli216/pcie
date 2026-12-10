@@ -24,6 +24,7 @@ interface TestSdk {
   startVoice(patient?: { idPi: string; idVis?: string; outpatientEmr?: VoiceOutpatientEmrTemplateInput }): Promise<unknown>;
   receivePatient(patientId: string, optionalInfo?: { idVis?: string; outpatientEmr?: VoiceOutpatientEmrTemplateInput }): Promise<unknown>;
   stop(): Promise<unknown>;
+  sendFeedback(requestId: string, status: string): Promise<unknown>;
   on(type: string, callback: (data: unknown) => void): void;
   _http: { post(path: string, data: unknown): Promise<unknown> };
   _callWithFallback: (httpCall: () => Promise<unknown>) => Promise<unknown>;
@@ -135,6 +136,37 @@ describe('voice template writeback delivered through the distributed HIS SDK', (
     expect(confirmed.mock.calls).toEqual([[payload], [nextPayload]]);
   });
 
+  it.each(['accepted HTTP receipt', 'WebSocket receipt'] as const)('preserves the resumed voice binding after a %s', async (transport) => {
+    const source = { ...template, targetFieldIds: ['主诉文本'] };
+    const values = { 主诉文本: '本轮已核对的病历' };
+    const payload = await buildVoicePayload(source, values, { chiefComplaint: values.主诉文本 }, values);
+    const { sdk, confirmed, error } = await dispatchToHis(source, payload);
+    const patient = { idPi: 'SYN-WIRE-PATIENT', idVis: visitId };
+    const nextSource = { ...source, requestId: 'SYN-NEXT-REQUEST' };
+    const next = await buildVoicePayload(nextSource, values, { chiefComplaint: values.主诉文本 }, values);
+
+    // An entry click before the successful receipt must keep the first authorization.
+    await sdk.startVoice({ ...patient, outpatientEmr: nextSource });
+    sdk._dispatchEnvelope({ event: {
+      id: 'EARLY-NEXT', type: 'record-confirmed', consultationId: visitId, payload: next,
+    } });
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(error).toHaveBeenCalledOnce();
+    error.mockClear();
+
+    if (transport === 'accepted HTTP receipt') await sdk.sendFeedback(source.requestId, 'success');
+    else sdk._dispatchEnvelope({ event: {
+      id: 'SYN-RECEIPT', type: 'reference-feedback', consultationId: visitId,
+      payload: { ...payload, resultType: 'reference-feedback', referenceStatus: 'success' },
+    } });
+    await sdk.startVoice({ ...patient, outpatientEmr: nextSource });
+    sdk._dispatchEnvelope({ event: {
+      id: 'SYN-NEXT', type: 'record-confirmed', consultationId: visitId, payload: { ...payload, timestamp: timestamp + 1 },
+    } });
+    expect(confirmed.mock.calls).toEqual([[payload], [{ ...payload, timestamp: timestamp + 1 }]]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
   it('delivers a single direct field with the text confirmed by the doctor', async () => {
     const source = { ...template, targetFieldIds: ['主诉文本'] };
     const values = { 主诉文本: '反复干咳三天。' };
@@ -243,7 +275,7 @@ describe('reception template writeback delivered through the distributed HIS SDK
     let eventId = 0;
     function dispatch(payload: Record<string, unknown>) {
       sdk._dispatchEnvelope({ event: {
-        id: 'SYN-RECEPTION-' + ++eventId, consultationId: visitId, type: 'record-confirmed', payload,
+        id: 'SYN-RECEPTION-' + ++eventId, consultationId: visitId, type: payload.resultType, payload,
       } });
     }
     return { sdk, confirmed, error, dispatch };
@@ -272,7 +304,7 @@ describe('reception template writeback delivered through the distributed HIS SDK
     expect(confirmed).toHaveBeenCalledExactlyOnceWith(marked);
   });
 
-  it.each(['reception', 'voice'] as const)('honors only the %s source of a completed result after startVoice receives a different template', async (source) => {
+  it.each(['reception', 'voice'] as const)('validates both writebacks and their receipts in the same visit, starting with %s', async (source) => {
     const { sdk, confirmed, error, dispatch } = observe();
     await sdk.receivePatient(patientId, { idVis: visitId, outpatientEmr: receipt });
     await sdk.startVoice({ idPi: patientId, idVis: visitId, outpatientEmr: voice });
@@ -280,9 +312,15 @@ describe('reception template writeback delivered through the distributed HIS SDK
     dispatch({ ...receiptResult });
     expect(confirmed).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledTimes(2);
-    const expected = source === 'voice' ? { ...voiceResult } : { ...receiptResult, templateBindingSource: 'reception' };
-    dispatch(expected);
-    expect(confirmed).toHaveBeenCalledExactlyOnceWith(expected);
+    const refill = { ...receiptResult, templateBindingSource: 'reception' };
+    const ordered = source === 'voice' ? [voiceResult, refill] : [refill, voiceResult];
+    for (const expected of ordered) {
+      dispatch(expected);
+      const receiptPayload = expected.requestId === receiptResult.requestId ? receiptResult : voiceResult;
+      dispatch({ ...receiptPayload, resultType: 'reference-feedback', referenceStatus: 'success' });
+    }
+    expect(confirmed.mock.calls).toEqual(ordered.map(expected => [expected]));
+    expect(error).toHaveBeenCalledTimes(2);
   });
 
   it.each(['plain-reception', 'new-template', 'stop', 'cancel', 'other-visit'] as const)('invalidates an old reception binding on %s', async (change) => {

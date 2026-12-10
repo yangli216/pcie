@@ -576,8 +576,14 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     await handleVoiceStop(input.audio, input.text);
   }
 
-  const stopOwnerWatch = watch(() => [getVoiceConsultationCacheScope(currentPatient.value), currentConsultationId(), options.voiceOutpatientEmrContext?.value, requiresHisTemplate()],
-    () => { if (activeRequest) resetVoiceSessionState(); }, { flush: 'sync' });
+  const stopOwnerWatch = watch([
+    () => getVoiceConsultationCacheScope(currentPatient.value), currentConsultationId,
+    () => options.voiceOutpatientEmrContext?.value, requiresHisTemplate,
+  ], ([owner, visit], [previousOwner, previousVisit]) => {
+    if (activeRequest || (intentResult.value && (owner !== previousOwner || visit !== previousVisit))) {
+      resetVoiceSessionState();
+    }
+  }, { flush: 'sync' });
   if (getCurrentScope()) onScopeDispose(() => { stopOwnerWatch(); resetVoiceSessionState(); });
 
   async function discardVoiceRound(reason: string): Promise<boolean> {
@@ -620,11 +626,6 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     isProcessingVoice,
     consultationRoundId,
     resetVoiceSessionState,
-    beginGeneratedClinicalResult: generatedClinicalResultSession.begin,
-    completeGeneratedClinicalResult: generatedClinicalResultSession.complete,
-    failGeneratedClinicalResult: generatedClinicalResultSession.fail,
-    updateGeneratedClinicalResultPartial: generatedClinicalResultSession.updatePartial,
-    updateGeneratedClinicalResultProgress: generatedClinicalResultSession.updateProgress,
     showGeneratedClinicalResult,
     resumeCachedVoiceResult,
     hasCachedVoiceResult: (patient?: AppPatient | null) => {

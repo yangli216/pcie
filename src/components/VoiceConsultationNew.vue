@@ -11,7 +11,7 @@ import {
   chronicRefillTimingTracker,
   useChronicRefillTimingPresentation,
 } from '@features/reception-risk';
-import { ref, shallowRef, computed, watch, inject, onMounted, onBeforeUnmount, onUnmounted, nextTick } from 'vue';
+import { ref, shallowRef, computed, watch, inject, onMounted, onBeforeUnmount, onDeactivated, onUnmounted, nextTick } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { PatientHeader } from '@entities/patient';
 import Icon from '@shared/ui/Icon.vue';
@@ -223,6 +223,7 @@ const props = withDefaults(defineProps<{
   processing?: boolean;
   /** 收起当前慢病轮次时保留编辑器与 HIS 回执监听。 */
   suspended?: boolean;
+  writebackBlocked?: boolean;
   secondaryFooterActionText?: string;
   secondaryFooterActionDisabled?: boolean;
   voiceOutpatientEmrContext?: VoiceOutpatientEmrStartContext | null;
@@ -239,8 +240,9 @@ const props = withDefaults(defineProps<{
 });
 
 const emit = defineEmits<{
-  close: [chronicRefillRoundId?: string];
+  close: [completedRoundId?: string];
   cancel: [];
+  'writeback-pending': [roundId: string, pending: boolean];
   'retry-generation': [];
   'secondary-footer-action': [];
 }>();
@@ -251,6 +253,9 @@ watch(() => props.suspended, suspended => {
   // 部分 HIS 章节在失焦时才提交输入。先结束本页编辑，再隐藏其 DOM。
   const focused = document.activeElement;
   if (suspended && focused instanceof HTMLElement && resultRoot.value?.contains(focused)) focused.blur();
+});
+onDeactivated(() => {
+  if (resultChannel.value === 'voice') persistEditorSnapshotImmediate();
 });
 const recommendationPolicy = computed(() => props.intentResult?.recommendationPolicy);
 const resultRegenerating = ref(false);
@@ -351,6 +356,11 @@ const {
   markWritebackPending,
   applyWritebackFeedback: applyWritebackFeedbackStatus,
 } = writebackStatus;
+watch(waitingWritebackFeedback, pending => {
+  if (props.consultationRoundId) {
+    emit('writeback-pending', props.consultationRoundId, pending);
+  }
+}, { flush: 'sync' });
 const channelStrategy = useClinicalResultChannelStrategy({
   channel: () => props.channel,
   showPatientHeader: () => props.showPatientHeader,
@@ -1104,6 +1114,7 @@ const writingTemplateRecordOnly = computed(() => Boolean(voiceTemplateContext.va
   && !writebackScope.value.includeDiagnosis && !writebackScope.value.orderTypes.length));
 const canSubmit = computed(() => (
   !resultActionsLocked.value
+  && !props.writebackBlocked
   && (!diagnosisLoading.value || writingTemplateRecordOnly.value)
   && (!treatmentLoading.value || (writingTemplateRecordOnly.value && !treatmentGenerationIsInitial.value))
   && !isWritebackBusy.value
@@ -1112,7 +1123,7 @@ const canSubmit = computed(() => (
 ));
 
 async function handleCancelConfirmed(): Promise<void> {
-  if (isWritebackBusy.value) return;
+  if (isWritebackBusy.value || props.writebackBlocked) return;
   voiceTemplateDraft.reset();
   clearVoiceFeedbackDraft();
   void submitVoiceAbandonedUserLog();
@@ -1358,7 +1369,7 @@ const {
   clearVoiceFeedbackDraft,
   clearWritebackFeedback: clearLastFeedback,
   closeResult: () => {
-    if (resultChannel.value === 'chronic-refill' && props.consultationRoundId) {
+    if (props.consultationRoundId) {
       emit('close', props.consultationRoundId);
     } else {
       emit('close');
@@ -1710,7 +1721,7 @@ function focusFirstMissingMedicinePrimaryField(item: TreatmentRecommendation): v
   if (!Number.isFinite(Number((normalized.days || '').trim())) || Number((normalized.days || '').trim()) <= 0) {
     void nextTick(() => {
       const editorKey = getTreatmentEditorKey(item);
-      const input = Array.from(document.querySelectorAll<HTMLInputElement>('[data-treatment-days-input]'))
+      const input = Array.from(resultRoot.value?.querySelectorAll<HTMLInputElement>('[data-treatment-days-input]') ?? [])
         .find((element) => element.dataset.treatmentDaysInput === editorKey);
       input?.focus();
       input?.select();
@@ -3136,7 +3147,7 @@ function openInsuranceQuickSelector(rec: TreatmentRecommendation, event?: Event)
   openSecondarySelector(rec, 'insurance');
   void nextTick(() => {
     const editorKey = getTreatmentEditorKey(rec);
-    const input = Array.from(document.querySelectorAll<HTMLInputElement>('[data-treatment-insurance-input]'))
+    const input = Array.from(resultRoot.value?.querySelectorAll<HTMLInputElement>('[data-treatment-insurance-input]') ?? [])
       .find((element) => element.dataset.treatmentInsuranceInput === editorKey);
     input?.focus();
     input?.select();
@@ -4361,7 +4372,7 @@ useChronicRefillTimingPresentation(() => ({
       >
         一键回写
       </button>
-      <button class="footer-cancel-btn" type="button" :disabled="isWritebackBusy" @click="handleCancelClick">放弃</button>
+      <button class="footer-cancel-btn" type="button" :disabled="isWritebackBusy || writebackBlocked" @click="handleCancelClick">放弃</button>
     </div>
 
     <ClinicalResultSupplementDialog
@@ -4381,7 +4392,7 @@ useChronicRefillTimingPresentation(() => ({
         </div>
         <div class="confirm-dialog-actions">
           <button class="confirm-btn secondary" type="button" @click="closeCancelConfirm">继续编辑</button>
-          <button class="confirm-btn danger" type="button" @click="confirmCancel">确认放弃</button>
+          <button class="confirm-btn danger" type="button" :disabled="writebackBlocked" @click="confirmCancel">确认放弃</button>
         </div>
       </div>
     </div>

@@ -13,6 +13,7 @@ interface TestSdk {
   receivePatient(id: string, info: Record<string, unknown>): Promise<unknown>;
   startVoice(patient?: Record<string, unknown>): Promise<unknown>;
   stop(): Promise<unknown>;
+  sendFeedback(requestId: string, status: string): Promise<unknown>;
   on(type: string, handler: (payload: unknown) => void): void;
   _establishWebSocket(): void;
   _answerRefillTemplate(id: string, sequence?: number): Promise<void> | undefined;
@@ -347,6 +348,32 @@ describe('Baiyun reception template lookup over the existing SDK WebSocket', () 
       expect(h.post).toHaveBeenLastCalledWith('/consultation/reference-feedback', expect.objectContaining({
         requestId: template.requestId, consultationId: received.idVis, status: 'failed',
       }));
+    },
+  );
+
+  it.each(['saved values', 'changed targets', 'changed definition'] as const)(
+    'reuses the original refill authorization after an accepted receipt with %s', async change => {
+      const h = setup();
+      h.open();
+      await h.receive();
+      h.station.EMRView = h.view;
+      const chapters = [{ ID: 'chief', eles: [{ ID: 'chief', TYPE: 'text', VALUE: '', TEXT: '' }] }];
+      h.pageTemplate.templateDefinition = JSON.stringify(chapters);
+      await h.sdk._answerRefillTemplate('LOOKUP');
+      const confirmed = vi.fn();
+      h.sdk.on('record-confirmed', confirmed);
+      h.dispatch(template.requestId, 'ORIGINAL');
+      expect(confirmed).toHaveBeenCalledOnce();
+      h.pageTemplate.templateHtml += '<p>本次已保存的正文</p>';
+      chapters[0].eles[0].TEXT = '本次已保存的正文';
+      chapters[0].eles[0].VALUE = '本次已保存的正文';
+      if (change === 'changed definition') chapters[0].eles[0].TYPE = 'select';
+      h.pageTemplate.templateDefinition = JSON.stringify(chapters);
+      if (change === 'changed targets') h.pageTemplate.targetFieldIds.pop();
+      await h.sdk.sendFeedback(template.requestId, 'success');
+      h.dispatch(template.requestId, 'REVISED');
+      expect(confirmed).toHaveBeenCalledTimes(change === 'saved values' ? 2 : 1);
+      expect(h.build).toHaveBeenCalledOnce();
     },
   );
 

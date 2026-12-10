@@ -12,6 +12,7 @@ import type { DiscardedOutpatientTemplateRound, VoiceOutpatientEmrStartContext }
 export interface VoiceOutpatientEmrWorkflowOptions {
   currentPatient: Ref<AppPatient | null>;
   notify?: (message: string, type?: 'success' | 'error' | 'info') => void;
+  hasVoiceResult?: () => boolean;
 }
 
 export function useVoiceOutpatientEmrWorkflow(
@@ -101,8 +102,10 @@ export function useVoiceOutpatientEmrWorkflow(
   async function prepareChronicRefillTemplate(fromReception: boolean): Promise<'his-template' | 'fixed' | false> {
     const attempt = ++refillAttempt;
     const encounter = reception;
+    const hasReceptionTemplate = encounter?.resolution.kind === 'ready' || Boolean(encounter?.refillReceptionId);
+    const separateBinding = fromReception && hasReceptionTemplate && options.hasVoiceResult?.();
     chronicRefillContext.value = null;
-    if ((!fromReception || !encounter) && startContext.value) {
+    if (!separateBinding && (!fromReception || !encounter) && startContext.value) {
       chronicRefillContext.value = startContext.value;
       return 'his-template';
     }
@@ -112,7 +115,7 @@ export function useVoiceOutpatientEmrWorkflow(
         && (!encounter.visitId || getPatientContextVisitId(options.currentPatient.value) === encounter.visitId)));
     if (!isCurrent()) return false;
     const voice = encounter?.reopenedVoice;
-    const useVoice = voice && voice.kind !== 'none';
+    const useVoice = !separateBinding && voice && voice.kind !== 'none';
     const resolution = useVoice ? voice : encounter?.resolution;
     if (resolution?.kind === 'invalid') {
       options.notify?.(resolution.message, 'error');
@@ -160,8 +163,11 @@ export function useVoiceOutpatientEmrWorkflow(
   }
 
   async function prepareFromStartVoice(payload: unknown): Promise<boolean> {
-    refillAttempt += 1;
-    chronicRefillContext.value = null;
+    const current = startContext.value;
+    if (current && current.visitId === getPatientContextVisitId(options.currentPatient.value)
+      && chronicRefillContext.value?.template.requestId === current.template.requestId) {
+      return refreshTemplate();
+    }
     const resolution = resolveVoiceOutpatientEmrStartContext(payload);
     if (resolution.kind !== 'none') requiresHisTemplate.value = true;
     const sameVisit = resolution.kind === 'ready'

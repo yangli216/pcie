@@ -230,9 +230,9 @@ fn event_summary(result: &ConsultationResult) -> Value {
 }
 
 async fn events(state: web::Data<SharedAppState>) -> HttpResponse {
-    match state.event_queue.lock() {
-        Ok(queue) => HttpResponse::Ok().json(
-            json!({ "ok": true, "events": queue.iter().map(event_summary).collect::<Vec<_>>() }),
+    match state.events.lock() {
+        Ok(events) => HttpResponse::Ok().json(
+            json!({ "ok": true, "events": events.history().iter().map(event_summary).collect::<Vec<_>>() }),
         ),
         Err(_) => state_unavailable(),
     }
@@ -260,7 +260,7 @@ async fn status(app: web::Data<AppHandle>, state: web::Data<SharedAppState>) -> 
         .as_str()
         .or(visit)
         .or_else(|| Some(current.as_ref()?.id_pi.as_str()));
-    let Ok(last) = state.last_result.lock() else {
+    let Ok(events) = state.events.lock() else {
         return state_unavailable();
     };
     let request_id = view["requestId"]
@@ -274,18 +274,15 @@ async fn status(app: web::Data<AppHandle>, state: web::Data<SharedAppState>) -> 
                 .as_str()
         })
         .or_else(|| {
-            last.as_ref()
+            events.history().back()
                 .filter(|r| Some(r.consultation_id.as_str()) == consultation)
                 .and_then(|r| r.record["requestId"].as_str())
         });
-    let Ok(queue) = state.event_queue.lock() else {
-        return state_unavailable();
-    };
     HttpResponse::Ok().json(json!({
         "ok": true, "bridgePort": http_server::bridge_port(), "testMode": true,
         "currentView": view["currentView"], "windowBounds": geometry, "activeConsultationId": consultation,
-        "activeVisitId": visit, "activeRequestId": request_id, "hasLastResult": last.is_some(),
-        "eventCount": queue.len()
+        "activeVisitId": visit, "activeRequestId": request_id, "hasLastResult": !events.history().is_empty(),
+        "eventCount": events.history().len()
     }))
 }
 
@@ -375,7 +372,7 @@ async fn window_command(
 mod tests {
     use super::*;
     use actix_web::{test, App};
-    use std::{collections::VecDeque, sync::Arc};
+    use std::sync::Arc;
 
     #[actix_web::test]
     async fn native_sleep_obeys_the_runtime_mode_gate() {
@@ -431,8 +428,7 @@ mod tests {
     async fn authorization_precedes_body_parsing_and_events_are_read_only_status_summaries() {
         let state = Arc::new(crate::AppState {
             current_consultation: Mutex::new(None),
-            last_result: Mutex::new(None),
-            event_queue: Mutex::new(VecDeque::new()),
+            events: Mutex::default(),
             refill_templates: Default::default(),
             browser_context: Mutex::new(None),
             result_tx: tokio::sync::broadcast::channel(1).0,
@@ -484,6 +480,6 @@ mod tests {
             assert_eq!(body["events"][1]["referenceMessage"], "回写失败");
             assert!(!body.to_string().contains("sensitive"));
         }
-        assert_eq!(state.event_queue.lock().unwrap().len(), 2);
+        assert_eq!(state.events.lock().unwrap().history().len(), 2);
     }
 }

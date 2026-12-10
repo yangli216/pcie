@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<{
   consultationRoundId?: string | null;
   processing?: boolean;
   suspended?: boolean;
+  writebackBlocked?: boolean;
   showPatientHeader?: boolean;
   secondaryFooterActionText?: string;
   secondaryFooterActionDisabled?: boolean;
@@ -43,8 +44,9 @@ const canMountEditor = computed(() => {
 });
 
 const emit = defineEmits<{
-  close: [chronicRefillRoundId?: string];
+  close: [completedRoundId?: string];
   cancel: [];
+  'writeback-pending': [roundId: string, pending: boolean];
   'retry-generation': [];
   'return-to-reception': [];
   'secondary-footer-action': [];
@@ -61,11 +63,13 @@ const emit = defineEmits<{
     :consultation-round-id="props.consultationRoundId"
     :processing="props.processing"
     :suspended="props.suspended"
+    :writeback-blocked="props.writebackBlocked"
     :show-patient-header="props.showPatientHeader"
     :secondary-footer-action-text="props.secondaryFooterActionText"
     :secondary-footer-action-disabled="props.secondaryFooterActionDisabled"
     :voice-outpatient-emr-context="props.voiceOutpatientEmrContext"
     @close="(...args) => emit('close', ...args)"
+    @writeback-pending="(roundId, pending) => emit('writeback-pending', roundId, pending)"
     @cancel="emit('cancel')"
     @retry-generation="emit('retry-generation')"
     @secondary-footer-action="emit('secondary-footer-action')"

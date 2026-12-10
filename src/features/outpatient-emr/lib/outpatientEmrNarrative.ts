@@ -440,6 +440,24 @@ export function renderOutpatientEmrNarrative(
   return result;
 }
 
+/** Literal subject stated right after each flag in its clause (e.g. “有无1” → “类似发病史”). */
+export function outpatientEmrPresenceFlagSubjects(
+  sections: readonly OutpatientEmrNarrativeSection[], fieldIds: ReadonlySet<string>,
+): Map<string, string> {
+  const subjects = new Map<string, string>();
+  for (const section of sections) {
+    for (const clause of section.clauses) {
+      clause.parts.forEach((part, index) => {
+        if (part.kind !== 'field' || !fieldIds.has(part.field.id)) return;
+        const next = clause.parts[index + 1];
+        const subject = next?.kind === 'text' ? next.text.split(/[，,；;。：:]/u, 1)[0].trim() : '';
+        if (subject) subjects.set(part.field.id, subject);
+      });
+    }
+  }
+  return subjects;
+}
+
 export function renderOutpatientEmrNarrativeSections(
   sections: readonly OutpatientEmrNarrativeSection[], values: Readonly<Record<string, string>>,
 ): OutpatientEmrNarrativePart[] {
