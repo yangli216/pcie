@@ -2,7 +2,7 @@ import type { Ref } from 'vue';
 import type { HisOutpatientFollowUpContext } from '@/services/his/types';
 import type { ReportFollowUpAssessment } from '@/types/reportInterpretation';
 import type { AppPatient } from '@/types/appState';
-import { getPatientContextAnchorId } from '@/utils/patientContext';
+import { getPatientContextAnchorId, getPatientContextId } from '@/utils/patientContext';
 import type {
   ClinicalResultGenerationStage,
   ClinicalResultInput,
@@ -20,8 +20,10 @@ import type { ReceptionSessionController } from './useReceptionSessionController
 import type {
   OutpatientVoiceEntryDecision,
   ReceptionOpportunity,
+  RouteVoiceTranscript,
 } from '../types';
-import { resolveVoiceChronicRefillRoute } from '../lib/voiceChronicRefillRouting';
+import { resolveVoiceChronicRefillRoute, screenVoiceChronicRefill } from '../lib/voiceChronicRefillRouting';
+import { classifyVoiceChronicRefillIntent } from '../api/voiceChronicRefillIntent';
 
 type ChronicRefillEntrySource = 'reception-capsule' | 'voice-transcript';
 
@@ -146,6 +148,7 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
         stage: 'preparing-context',
         message: `正在读取${diagnosisText}历史资料与院内药品`,
       });
+      if (!isCurrentOpportunity(opportunity, patientAnchorId)) return;
       const timing = chronicRefillTimingTracker.start(generationSessionId);
       const result = await generateChronicRefillRecord(patient, scopedCandidate, {
         sessionId: generationSessionId,
@@ -190,33 +193,51 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
     }
   }
 
-  async function routeVoiceTranscript(transcript: string): Promise<boolean> {
-    const opportunity = session.getOpportunity('chronic-refill');
-    if (opportunity?.type !== 'chronic-refill') return false;
+  let voiceRouteSequence = 0;
 
-    const decision = resolveVoiceChronicRefillRoute(transcript, opportunity.candidate);
+  const routeVoiceTranscript: RouteVoiceTranscript = async (transcript, isCurrentVoiceRound) => {
+    const sequence = ++voiceRouteSequence;
+    if (!isCurrentVoiceRound()) return 'stale';
+    const patient = currentPatient.value;
+    const opportunity = session.getOpportunity('chronic-refill');
+    if (!patient || opportunity?.type !== 'chronic-refill') return 'continue';
+
+    const patientAnchorId = getPatientContextAnchorId(patient);
+    const patientId = getPatientContextId(patient);
+    const isCurrent = () => sequence === voiceRouteSequence
+      && isCurrentVoiceRound()
+      && getPatientContextId(currentPatient.value) === patientId
+      && isCurrentOpportunity(opportunity, patientAnchorId);
+    const conditions = getChronicRefillConditionOptions(opportunity.candidate);
+    const startedAt = performance.now();
+    const decision = screenVoiceChronicRefill(transcript, conditions)
+      ?? resolveVoiceChronicRefillRoute(await classifyVoiceChronicRefillIntent(transcript, conditions), conditions);
+    if (!isCurrent()) return 'stale';
     console.info(
       `[VoiceScenario] route=${decision.type} reason=${decision.reason}`
-      + ` candidateCount=${getChronicRefillConditionOptions(opportunity.candidate).length}`
+      + ` candidateCount=${conditions.length}`
+      + ` elapsedMs=${Math.round(performance.now() - startedAt)}`
       + ` scopeCount=${decision.type === 'confirm-chronic-refill' ? decision.conditionIds.length : 0}`,
     );
-    if (decision.type === 'continue-ordinary-voice') return false;
+    if (decision.type === 'continue-ordinary-voice') return 'continue';
 
     if (session.executingOpportunity.value) {
       showToast('当前复诊任务正在处理中，请稍候', 'info');
-      return true;
+      return 'handled';
     }
 
     if (decision.type === 'select-chronic-refill-scope') {
-      if (!requestChronicRefillScopeSelection) return false;
+      if (!requestChronicRefillScopeSelection) return 'continue';
       try {
         await requestChronicRefillScopeSelection();
+        if (!isCurrent()) return 'stale';
         resetVoiceSessionState();
         showToast('请确认本次需要续方的慢病范围', 'info');
-        return true;
+        return 'handled';
       } catch (error) {
+        if (!isCurrent()) return 'stale';
         trackError('open_voice_chronic_refill_scope_failed', error);
-        return false;
+        return 'continue';
       }
     }
 
@@ -225,8 +246,8 @@ export function useOutpatientScenarioRouter(options: OutpatientScenarioRouterOpt
       { conditionIds: decision.conditionIds },
       'voice-transcript',
     );
-    return true;
-  }
+    return 'handled';
+  };
 
   async function confirmFollowUp(assessment?: ReportFollowUpAssessment): Promise<void> {
     const patient = currentPatient.value;

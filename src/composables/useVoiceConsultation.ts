@@ -14,6 +14,7 @@ import { nextTick, ref, type Ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { trackClick, trackError, trackRecommendationAction } from '@services/operationTracker';
 import type { AppPatient } from '@/types/appState';
+import type { RouteVoiceTranscript } from '@features/reception/types';
 import type { PatientMemoryBrief } from '@entities/patient-memory';
 import { buildPatientMemoryPromptContext } from '@features/patient-memory/lib/patientMemoryPromptContext';
 import {
@@ -35,6 +36,7 @@ import {
 import { submitConsultationUserLog } from '@services/consultationUserLog';
 import {
   getPatientContextAllergyHistory,
+  getPatientContextId,
   getPatientContextAgeText,
   getPatientContextCurrentMedicationHistory,
   getPatientContextFamilyHistory,
@@ -67,8 +69,8 @@ export interface VoiceConsultationOptions {
   showToast: (msg: string, type?: 'success' | 'error' | 'info', duration?: number) => void;
   /** 打开共享语音结果页 */
   openVoiceConsultation: () => Promise<void>;
-  /** 普通语音模型启动前的门诊场景路由；返回 true 表示转写已由其他场景消费。 */
-  routeVoiceTranscript?: (transcript: string) => Promise<boolean>;
+  /** 普通语音模型启动前的门诊场景路由。 */
+  routeVoiceTranscript?: RouteVoiceTranscript;
   /** 工作模式 API */
   workMode: {
     exitWork: (sessionStatus?: 'completed' | 'cancelled' | 'error') => Promise<void>;
@@ -316,7 +318,7 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
 
   async function handleVoiceStop(audioBlob: Blob, transcribedText: string): Promise<void> {
     console.log('[VoiceConsultation] handleVoiceStop received blob:', audioBlob?.size, 'bytes');
-    console.log('[VoiceConsultation] Transcribed text:', transcribedText);
+    console.log('[VoiceConsultation] Transcription length:', transcribedText?.length ?? 0);
 
     if (!transcribedText?.trim()) {
       showToast('未识别到有效语音内容', 'error');
@@ -328,12 +330,14 @@ export function useVoiceConsultation(options: VoiceConsultationOptions) {
     let timing: ReturnType<typeof voiceTimingTracker.start> | undefined;
     try {
       const normalizedText = transcribedText.trim();
-      if (await options.routeVoiceTranscript?.(normalizedText)) {
-        return;
-      }
-      if (currentToken !== processingToken) return;
+      const consultationId = currentConsultationId();
+      const patientId = getPatientContextId(currentPatient.value);
+      const isCurrentVoiceRound = () => currentToken === processingToken
+        && currentConsultationId() === consultationId
+        && getPatientContextId(currentPatient.value) === patientId;
+      const route = await options.routeVoiceTranscript?.(normalizedText, isCurrentVoiceRound);
+      if (route === 'handled' || route === 'stale' || !isCurrentVoiceRound()) return;
 
-      const consultationId = resolveVoiceConsultationId(currentPatient.value);
       consultationRoundId.value = crypto.randomUUID();
       const roundId = consultationRoundId.value;
       timing = voiceTimingTracker.start(roundId);

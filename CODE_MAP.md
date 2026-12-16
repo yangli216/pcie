@@ -58,7 +58,7 @@ Win7 原生兼容构建：`scripts/win7-cargo-runner.mjs` 管理独立 `src-taur
 
 普通语音路由稳定性：`features/voice-consultation/lib/voiceRecommendationPlan.ts`（模型 mode 到客户端固定执行集合的策略、协议集合归一与决策摘要）+ `model/voiceRoutingDiagnostics.ts`（请求指纹、纯文本决策日志去重）；普通语音识别/修复及药品、检查、检验下游生成通过 `llm.ts` 显式发送低温度，其他场景默认参数不变。
 
-语音复诊配药分流：`features/reception/lib/voiceChronicRefillRouting.ts` 在普通语音模型启动前，以转写文本和当前 `ChronicRefillCandidate` 纯规则判定继续普通语音、直接确认已明确慢病范围或返回现有范围选择器；`features/reception/model/useOutpatientScenarioRouter.ts` 执行患者 / 机会隔离并复用既有 `chronic-refill` 单次生成流，`useVoiceConsultation.ts` 只调用注入的场景路由，不承载慢病规则。
+语音复诊配药分流：`features/reception/lib/voiceChronicRefillRouting.ts` 负责排除报告和病情变化、校验候选范围与语义结果；`features/reception/api/voiceChronicRefillIntent.ts` 通过现有签名模型接口判定用药意图；`useOutpatientScenarioRouter.ts` 校验患者、就诊、当前机会和请求身份，复用既有范围选择或 `chronic-refill` 单次病历生成。两个语音入口都由 `useVoiceConsultation.ts` 注入路由并提供轮次校验。
 
 语音流式输出顺序：`features/voice-consultation/lib/voiceIntentStreamProtocol.ts` 统一诊断/路由优先、候选随后到达的当前请求协议，并对托管提示词的完整 NDJSON 示例只重排原行；运行时协议同时固定普通语音西医诊断推荐使用国家医保 ICD-10 2.0 目录口径，确保托管 Prompt override 不能绕过；`prompts.ts` 与 PCIE Server 内置提示词同步 v1.5。
 

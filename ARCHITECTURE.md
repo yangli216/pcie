@@ -1253,10 +1253,10 @@ RealtimeSpeechService (优先 DashScope，可降级 OpenAI 兼容转写)
     ↓
 voiceConsultation.handleVoiceStop() (停止录音)
     ↓
-voiceChronicRefillRouting.ts（转写文本 + 当前接诊慢病候选的确定性场景判定）
+voiceChronicRefillRouting.ts（本地报告 / 病情变化门禁 + 托管续方语义判定）
     ├── 明确且安全的复诊配药范围：useOutpatientScenarioRouter 直接复用 chronic-refill 单次流
-    ├── 多慢病但未明确范围：返回接诊胶囊并展开现有范围选择器，不启动模型
-    └── 报告回诊 / 新发症状 / 急症 / 非续方语义：继续普通语音链路
+    ├── 明确泛指续方但多慢病未明确范围：展开现有范围选择器
+    └── 报告回诊 / 新发症状 / 急症 / 非续方语义 / 判定失败：继续原有链路
     ↓
 llm.ts (调用 LLM API，生成结构化病历)
     ↓
@@ -1271,7 +1271,7 @@ Tauri Command: complete_consultation（resultType=record-confirmed）
 HIS 系统（通过 WebSocket /api/consultation/events/ws 获取）
 ```
 
-语音复诊分流不读取或改写普通语音结果缓存，不新增模型调用。`features/reception/lib/voiceChronicRefillRouting.ts` 是无副作用 Strategy，只返回继续普通语音、直接确认慢病范围或请求范围选择三类决策；`useOutpatientScenarioRouter.ts` 负责校验当前患者 / 当前机会、打开范围选择器或调用既有 `confirmChronicRefill`。直接命中的语音复诊仍由 `generateChronicRefillRecord` 按 `record_core → medication_scope → review_plan → recommended_medicines → record_extra → done` 单次流生成，并继续经过患者锚点、机会身份和生成 session 隔离。App 仅注入路由回调与窗口编排，不承载疾病、关键词或范围规则。
+语音续方分流由 `features/reception/lib/voiceChronicRefillRouting.ts` 执行本地前置门禁、校验语义结果并映射当前候选；`features/reception/api/voiceChronicRefillIntent.ts` 经既有签名 LLM 出口做一次有时限的判定，输入限于转写和候选标识、病名及分组，只接受受限意图和候选白名单。用药词是进入判定的线索。不确定、判定失败或未知候选 ID 按普通语音处理。`useOutpatientScenarioRouter.ts` 在异步后使用患者 / 就诊锚点、当前机会身份、请求顺序与调用方语音处理轮次拦截过期结果；过期请求不会打开范围选择或启动普通病历。手动慢病入口沿用现有确认逻辑。语音命中后仍由 `generateChronicRefillRecord` 使用现有单次病历生成流及其会话门禁。App 只传递路由回调。
 
 ---
 

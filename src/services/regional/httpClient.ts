@@ -206,9 +206,10 @@ export async function regionalGet<T>(path: string): Promise<T> {
   return regionalFetch<T>(path);
 }
 
-export async function regionalPost<T>(path: string, body: unknown): Promise<T> {
+export async function regionalPost<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   return regionalFetch<T>(path, {
     method: 'POST',
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   });
 }

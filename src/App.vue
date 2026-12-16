@@ -40,7 +40,7 @@ import { useAppKeyboardShortcuts } from "@app/shortcuts/useAppKeyboardShortcuts"
 import { useWindowManagement } from "@app/shell/useWindowManagement";
 import { useWindowTransitionCoordinator } from "@app/shell/useWindowTransitionCoordinator";
 import { useWorkMode } from "@app/shell/useWorkMode";
-import { useVoiceConsultation } from "./composables/useVoiceConsultation";
+import { useVoiceConsultation, type VoiceConsultationOptions } from "./composables/useVoiceConsultation";
 import { useEventListeners } from "./composables/useEventListeners";
 import { useMinimizedSessions } from "./composables/useMinimizedSessions";
 import {
@@ -395,15 +395,13 @@ async function completeOutpatientEmrAnalysis(): Promise<void> {
 }
 
 // 初始化语音问诊 composable
-let routeVoiceTranscriptScenario: ((transcript: string) => Promise<boolean>) | null = null;
+let routeVoiceTranscriptScenario: VoiceConsultationOptions["routeVoiceTranscript"];
 const voiceConsultation = useVoiceConsultation({
   currentPatient,
   patientMemoryBrief,
   showToast,
   openVoiceConsultation,
-  routeVoiceTranscript: (transcript) => (
-    routeVoiceTranscriptScenario?.(transcript) || Promise.resolve(false)
-  ),
+  routeVoiceTranscript: (...args) => routeVoiceTranscriptScenario?.(...args) ?? Promise.resolve("continue"),
   workMode: { exitWork },
 });
 

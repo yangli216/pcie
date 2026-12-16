@@ -57,4 +57,5 @@ docs/*
 !docs/chronic-examination-reminders-uat.md
 !docs/autostart-uat.md
 !docs/physical-exam-guidance-uat.md
+!docs/voice-chronic-refill-routing-uat.md
 documents/*

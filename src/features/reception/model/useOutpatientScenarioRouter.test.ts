@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 import type { HisOutpatientFollowUpContext } from '@/services/his/types';
 import { buildPatientContext } from '@/utils/patientContext';
@@ -7,6 +7,13 @@ import {
   useOutpatientScenarioRouter,
 } from './useOutpatientScenarioRouter';
 import { useReceptionSessionController } from './useReceptionSessionController';
+import { classifyVoiceChronicRefillIntent } from '../api/voiceChronicRefillIntent';
+
+vi.mock('../api/voiceChronicRefillIntent', () => ({ classifyVoiceChronicRefillIntent: vi.fn() }));
+const classify = vi.mocked(classifyVoiceChronicRefillIntent);
+const currentRound = () => true;
+
+beforeEach(() => classify.mockReset());
 
 const followUpContext = {
   followUpEligible: true,
@@ -234,9 +241,11 @@ describe('useOutpatientScenarioRouter', () => {
       trackError: vi.fn(),
     });
 
+    classify.mockResolvedValueOnce('{"intent":"chronic","conditionIds":["高血压","前列腺增生"]}');
     await expect(router.routeVoiceTranscript(
       '原发性高血压、前列腺增生今天来复诊配药',
-    )).resolves.toBe(true);
+      currentRound,
+    )).resolves.toBe('handled');
 
     expect(generateChronicRefillRecord).toHaveBeenCalledWith(
       currentPatient.value,
@@ -249,7 +258,7 @@ describe('useOutpatientScenarioRouter', () => {
     expect(startVoiceInteraction).not.toHaveBeenCalled();
   });
 
-  it('returns ambiguous multi-disease refill speech to the existing scope selector without a model call', async () => {
+  function setupVoiceScopeRouter() {
     const currentPatient = ref(buildPatientContext({
       payload: { patientId: 'patient-1', visitId: 'visit-1', name: '张建国' },
     }));
@@ -295,12 +304,61 @@ describe('useOutpatientScenarioRouter', () => {
       trackError: vi.fn(),
     });
 
-    await expect(router.routeVoiceTranscript('今天来复诊配药')).resolves.toBe(true);
+    return { currentPatient, session, router, requestChronicRefillScopeSelection, resetVoiceSessionState, generateChronicRefillRecord };
+  }
 
+  it('opens the scope selector only after confirming a generic chronic refill', async () => {
+    const { router, requestChronicRefillScopeSelection, resetVoiceSessionState, generateChronicRefillRecord } = setupVoiceScopeRouter();
+    classify.mockResolvedValueOnce('{"intent":"chronic","conditionIds":[]}');
+    await expect(router.routeVoiceTranscript('今天来续方，平时那几个慢病的药', currentRound)).resolves.toBe('handled');
     expect(requestChronicRefillScopeSelection).toHaveBeenCalledOnce();
     expect(resetVoiceSessionState).toHaveBeenCalledOnce();
     expect(generateChronicRefillRecord).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['鼻腔内侧肿痛一月，来院配药。既往睡眠障碍，来院复诊配药。', '{"intent":"ordinary","conditionIds":[]}'],
+    ['医生：要续原来的药吗？患者：不，鼻子疼想开点。', '{"intent":"ordinary","conditionIds":[]}'],
+    ['今天来院配药', '{"intent":"uncertain","conditionIds":[]}'],
+    ['以前那个，再拿点', null],
+  ])('continues ordinary voice for %s', async (transcript, response) => {
+    const { router, requestChronicRefillScopeSelection, resetVoiceSessionState, generateChronicRefillRecord } = setupVoiceScopeRouter();
+    classify.mockResolvedValueOnce(response);
+    await expect(router.routeVoiceTranscript(transcript, currentRound)).resolves.toBe('continue');
+    expect(classify).toHaveBeenCalledExactlyOnceWith(transcript, expect.any(Array));
+    expect(requestChronicRefillScopeSelection).not.toHaveBeenCalled();
+    expect(resetVoiceSessionState).not.toHaveBeenCalled();
+    expect(generateChronicRefillRecord).not.toHaveBeenCalled();
+  });
+
+  it.each(['patient', 'visit', 'opportunity', 'round', 'new request'] as const)(
+    'ignores a late classifier response after changing the %s',
+    async (changed) => {
+      const { currentPatient, session, router, requestChronicRefillScopeSelection, generateChronicRefillRecord } = setupVoiceScopeRouter();
+      let resolve!: (value: string) => void;
+      classify.mockImplementationOnce(() => new Promise<string>((done) => { resolve = done; }));
+      let activeRound = true;
+      const result = router.routeVoiceTranscript('慢病的药续一下', () => activeRound);
+      if (changed === 'patient' || changed === 'visit') {
+        currentPatient.value = buildPatientContext({
+          payload: {
+            patientId: changed === 'patient' ? 'patient-2' : 'patient-1',
+            visitId: changed === 'visit' ? 'visit-2' : 'visit-1',
+          },
+        });
+      } else if (changed === 'opportunity') {
+        session.replaceOpportunity('chronic-refill', { ...session.getOpportunity('chronic-refill')! });
+      } else if (changed === 'round') {
+        activeRound = false;
+      } else {
+        await expect(router.routeVoiceTranscript('体检', currentRound)).resolves.toBe('continue');
+      }
+      resolve('{"intent":"chronic","conditionIds":[]}');
+      await expect(result).resolves.toBe('stale');
+      expect(requestChronicRefillScopeSelection).not.toHaveBeenCalled();
+      expect(generateChronicRefillRecord).not.toHaveBeenCalled();
+    },
+  );
 
   it('routes voice entry to report follow-up when HIS context is available', async () => {
     const currentPatient = ref(buildPatientContext({

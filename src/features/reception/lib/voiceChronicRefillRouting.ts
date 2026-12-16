@@ -1,13 +1,13 @@
 import {
-  getChronicRefillConditionOptions,
   isReportFollowUpIntent,
-  type ChronicRefillCandidate,
+  type getChronicRefillConditionOptions,
 } from '@features/reception-risk/lib/chronicRefillAssessment';
 
 export type VoiceChronicRefillRouteDecision =
   | {
       type: 'continue-ordinary-voice';
-      reason: 'no-candidate' | 'not-refill-purpose' | 'report-follow-up' | 'clinical-change';
+      reason: 'no-candidate' | 'no-medication-cue' | 'report-follow-up' | 'clinical-change'
+        | 'not-refill-purpose' | 'uncertain' | 'invalid-classification' | 'classification-unavailable';
     }
   | {
       type: 'confirm-chronic-refill';
@@ -19,7 +19,8 @@ export type VoiceChronicRefillRouteDecision =
       reason: 'multiple-candidates-without-explicit-scope';
     };
 
-const REFILL_PURPOSE_PATTERN = /(?:复诊配药|续方|续药|配药|开药|取药|拿药|继续用药|继续服药)/u;
+// 只用于跳过与用药无关的文本，不能判定续方。
+const MEDICATION_CUE_PATTERN = /(?:药|处方|续|再(?:开|拿|配)|(?:开|拿|配)(?:点|些)|照旧|同前|按(?:上次|原来|之前))/u;
 const REPORT_RESULT_PATTERN = /(?:报告|检查结果|检验结果|化验结果|影像结果|看结果|查看结果|解读结果)/u;
 const CLINICAL_CHANGE_PATTERNS = [
   /(?:新发|突发|突然出现|近期出现|症状加重|病情加重|明显加重|恶化)/u,
@@ -69,67 +70,73 @@ function hasClinicalChange(text: string): boolean {
     || URGENT_TERMS.some((term) => hasAffirmedTerm(text, term));
 }
 
-function isConditionMentioned(
-  text: string,
-  condition: ReturnType<typeof getChronicRefillConditionOptions>[number],
-): boolean {
-  const names = Array.from(new Set([
-    normalizeText(condition.diagnosis),
-    normalizeText(condition.diagnosisGroup),
-  ].filter(Boolean)));
-  return names.some((name) => hasAffirmedTerm(text, name));
-}
-
-/**
- * 只做语音转写到门诊场景的确定性判定，不启动模型、不修改会话状态。
- * 慢病候选来自当前接诊机会，转写不能新增历史中不存在的续方诊断。
- */
-export function resolveVoiceChronicRefillRoute(
+export function screenVoiceChronicRefill(
   transcript: string,
-  candidate: ChronicRefillCandidate | null | undefined,
-): VoiceChronicRefillRouteDecision {
-  if (!candidate) {
+  conditions: readonly VoiceRefillCondition[],
+): OrdinaryVoiceDecision | null {
+  if (conditions.length === 0) {
     return { type: 'continue-ordinary-voice', reason: 'no-candidate' };
   }
 
   const normalizedText = normalizeText(transcript);
-  if (!REFILL_PURPOSE_PATTERN.test(normalizedText)) {
-    return { type: 'continue-ordinary-voice', reason: 'not-refill-purpose' };
-  }
-
   if (
     REPORT_RESULT_PATTERN.test(normalizedText)
     && isReportFollowUpIntent({ chiefComplaint: transcript })
   ) {
     return { type: 'continue-ordinary-voice', reason: 'report-follow-up' };
   }
-
   if (hasClinicalChange(normalizedText)) {
     return { type: 'continue-ordinary-voice', reason: 'clinical-change' };
   }
+  if (!MEDICATION_CUE_PATTERN.test(normalizedText)) {
+    return { type: 'continue-ordinary-voice', reason: 'no-medication-cue' };
+  }
+  return null;
+}
 
-  const conditions = getChronicRefillConditionOptions(candidate);
-  const explicitConditionIds = conditions
-    .filter((condition) => isConditionMentioned(normalizedText, condition))
-    .map((condition) => condition.id);
-  if (explicitConditionIds.length > 0) {
+type OrdinaryVoiceDecision = Extract<VoiceChronicRefillRouteDecision, { type: 'continue-ordinary-voice' }>;
+export type VoiceRefillCondition = Pick<
+  ReturnType<typeof getChronicRefillConditionOptions>[number],
+  'id' | 'diagnosis' | 'diagnosisGroup'
+>;
+
+export function resolveVoiceChronicRefillRoute(
+  response: string | null,
+  conditions: readonly VoiceRefillCondition[],
+): VoiceChronicRefillRouteDecision {
+  if (response === null) {
+    return { type: 'continue-ordinary-voice', reason: 'classification-unavailable' };
+  }
+  const invalid: OrdinaryVoiceDecision = { type: 'continue-ordinary-voice', reason: 'invalid-classification' };
+  let parsed: { intent?: unknown; conditionIds?: unknown } | null;
+  try {
+    parsed = JSON.parse(response);
+  } catch {
+    return invalid;
+  }
+  if (
+    !Array.isArray(parsed?.conditionIds)
+    || Object.keys(parsed).length !== 2
+    || conditions.length === 0
+  ) return invalid;
+  const { intent, conditionIds } = parsed;
+  if (intent === 'ordinary' || intent === 'uncertain') {
+    if (conditionIds.length > 0) return invalid;
     return {
-      type: 'confirm-chronic-refill',
-      reason: 'explicit-scope',
-      conditionIds: explicitConditionIds,
+      type: 'continue-ordinary-voice',
+      reason: intent === 'ordinary' ? 'not-refill-purpose' : 'uncertain',
     };
   }
 
+  const allowedIds = new Set(conditions.map(({ id }) => id));
+  if (intent !== 'chronic' || conditionIds.some((id) => typeof id !== 'string' || !allowedIds.has(id))) {
+    return invalid;
+  }
+  if (conditionIds.length > 0) {
+    return { type: 'confirm-chronic-refill', reason: 'explicit-scope', conditionIds: [...new Set<string>(conditionIds)] };
+  }
   if (conditions.length === 1) {
-    return {
-      type: 'confirm-chronic-refill',
-      reason: 'single-candidate',
-      conditionIds: [conditions[0].id],
-    };
+    return { type: 'confirm-chronic-refill', reason: 'single-candidate', conditionIds: [conditions[0].id] };
   }
-
-  return {
-    type: 'select-chronic-refill-scope',
-    reason: 'multiple-candidates-without-explicit-scope',
-  };
+  return { type: 'select-chronic-refill-scope', reason: 'multiple-candidates-without-explicit-scope' };
 }

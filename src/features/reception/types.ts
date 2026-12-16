@@ -21,3 +21,9 @@ export type OutpatientVoiceEntryDecision =
   | { type: 'restore-voice-result' }
   | { type: 'report-follow-up'; context: HisOutpatientFollowUpContext }
   | { type: 'voice-capture' };
+
+/** The caller owns the voice processing round; the router checks it after waiting. */
+export type RouteVoiceTranscript = (
+  transcript: string,
+  isCurrentVoiceRound: () => boolean,
+) => Promise<'continue' | 'handled' | 'stale'>;

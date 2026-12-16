@@ -23,6 +23,7 @@ vi.mock('@services/operationTracker', () => ({
 }));
 vi.mock('@services/consultationUserLog', () => ({ submitConsultationUserLog: vi.fn() }));
 vi.mock('@/utils/patientContext', () => ({
+  getPatientContextId: (patient?: { idPi?: string }) => patient?.idPi ?? '',
   getPatientContextAllergyHistory: vi.fn(() => ''),
   getPatientContextAgeText: mocks.getPatientContextAgeText,
   getPatientContextCurrentMedicationHistory: vi.fn(() => ''),
@@ -129,9 +130,9 @@ describe('useVoiceConsultation result navigation ordering', () => {
     expect(api.intentResult.value?.chiefComplaint).toBe('咳嗽2天');
   });
 
-  it('lets a deterministic follow-up route consume the transcript before ordinary voice generation', async () => {
+  it('lets a follow-up route consume the transcript before ordinary voice generation', async () => {
     const ordinaryProcessCallCount = mocks.processTranscript.mock.calls.length;
-    const routeVoiceTranscript = vi.fn(async () => true);
+    const routeVoiceTranscript = vi.fn(async () => 'handled' as const);
     const openVoiceConsultation = vi.fn(async () => undefined);
     const api = useVoiceConsultation({
       currentPatient: ref({ idPi: 'patient-1' } as never),
@@ -146,10 +147,39 @@ describe('useVoiceConsultation result navigation ordering', () => {
       '原发性高血压、前列腺增生今天来复诊配药',
     );
 
-    expect(routeVoiceTranscript).toHaveBeenCalledWith('原发性高血压、前列腺增生今天来复诊配药');
+    expect(routeVoiceTranscript).toHaveBeenCalledWith('原发性高血压、前列腺增生今天来复诊配药', expect.any(Function));
     expect(mocks.processTranscript).toHaveBeenCalledTimes(ordinaryProcessCallCount);
     expect(openVoiceConsultation).not.toHaveBeenCalled();
     expect(api.consultationRoundId.value).toBeNull();
+  });
+
+  it('starts ordinary generation after the scene router leaves the transcript unconsumed', async () => {
+    mocks.processTranscript.mockResolvedValueOnce(result);
+    const api = useVoiceConsultation({
+      currentPatient: ref({ idPi: 'patient-1' } as never),
+      showToast: vi.fn(),
+      openVoiceConsultation: vi.fn(async () => undefined),
+      routeVoiceTranscript: vi.fn(async () => 'continue' as const),
+      workMode: { exitWork: vi.fn(async () => undefined) },
+    });
+    const transcript = '鼻腔内侧肿痛一月，来院配药。';
+    await api.handleVoiceStop(new Blob(['voice']), transcript);
+    expect(mocks.processTranscript).toHaveBeenLastCalledWith(transcript, expect.any(Object));
+  });
+
+  it('does not start ordinary generation after the routing round was discarded', async () => {
+    const ordinaryProcessCallCount = mocks.processTranscript.mock.calls.length;
+    const openVoiceConsultation = vi.fn(async () => undefined);
+    const api = useVoiceConsultation({
+      currentPatient: ref({ idPi: 'patient-1' } as never),
+      showToast: vi.fn(),
+      openVoiceConsultation,
+      routeVoiceTranscript: vi.fn(async () => 'stale' as const),
+      workMode: { exitWork: vi.fn(async () => undefined) },
+    });
+    await api.handleVoiceStop(new Blob(['voice']), '旧转写，来院配药');
+    expect(mocks.processTranscript).toHaveBeenCalledTimes(ordinaryProcessCallCount);
+    expect(openVoiceConsultation).not.toHaveBeenCalled();
   });
 
   it('abandons the capture without exiting work so App can return to the patient capsule', async () => {
