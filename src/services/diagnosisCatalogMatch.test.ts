@@ -201,3 +201,53 @@ describe('diagnosis catalog performance regressions', () => {
     expect(assessDiagnosisCatalogMatch({ queryName: '急性胃肠炎', catalog: [] }).status).toBe('unmatched');
   });
 });
+
+describe('diagnosis catalog anti-reverse-mismatch hardening', () => {
+  it.each([
+    ['慢性支气管炎急性发作', '慢性支气管炎'],
+    ['亚急性甲状腺炎', '慢性甲状腺炎'],
+    ['陈旧性心肌梗死', '急性心肌梗死'],
+    ['单侧乳腺增生', '双侧乳腺增生'],
+    ['左眼白内障', '双眼白内障'],
+    ['轻度贫血', '重度贫血'],
+    ['良性前列腺肿瘤', '恶性前列腺肿瘤'],
+    ['开放性胫骨骨折', '闭合性胫骨骨折'],
+    ['急性上呼吸道感染', '急性下呼吸道感染'],
+    ['上消化道出血', '下消化道出血'],
+    ['颈椎间盘突出', '腰椎间盘突出'],
+    ['上肢蜂窝织炎', '下肢蜂窝织炎'],
+  ])('marks opposite course/laterality/severity/nature/anatomy modifiers as conflict: %s vs %s', (queryName, targetName) => {
+    const result = assessDiagnosisCatalogMatch({
+      queryName,
+      catalog: [item(targetName, 'X99.0')],
+    });
+    expect(result.status).toBe('conflict');
+    expect(result.matchedItem).toBeNull();
+    expect(result.suggestedMatchItem).toBeNull();
+  });
+
+  it('treats unilateral and left/right as directionally compatible rather than conflicting', () => {
+    const unilateralCatalog = [item('单侧乳腺增生', 'N60.1')];
+    const compatible = assessDiagnosisCatalogMatch({
+      queryName: '左侧乳腺增生',
+      catalog: unilateralCatalog,
+    });
+    expect(compatible.status).toBe('compatible');
+    expect(compatible.suggestedMatchItem).toBe(unilateralCatalog[0]);
+
+    const bilateralVsLeft = assessDiagnosisCatalogMatch({
+      queryName: '左侧乳腺增生',
+      catalog: [item('双侧乳腺增生', 'N60.2')],
+    });
+    expect(bilateralVsLeft.status).toBe('conflict');
+  });
+
+  it('allows omitting conflict-only regional qualifiers without triggering a false conflict', () => {
+    const standard = item('关节炎', 'M13.9');
+    const result = assessDiagnosisCatalogMatch({
+      queryName: '膝关节炎',
+      catalog: [standard],
+    });
+    expect(result.status).not.toBe('conflict');
+  });
+});

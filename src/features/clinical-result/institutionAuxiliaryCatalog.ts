@@ -6,16 +6,18 @@ import {
 import type { TreatmentRecommendation } from '@/types/consultation';
 import { buildMedicalItemMatchedItem } from './recommendationHelpers';
 
+export type AuxiliaryCatalogType = 'exam' | 'lab_test' | 'procedure';
+
 export interface AuxiliaryCatalogEntry {
   ref: string;
-  type: 'exam' | 'lab_test';
+  type: AuxiliaryCatalogType;
   item: MedicalItem;
 }
 
 export interface InstitutionAuxiliaryCatalogContext {
   entries: AuxiliaryCatalogEntry[];
   promptContext: string;
-  counts: { exam: number; labTest: number };
+  counts: { exam: number; labTest: number; procedure?: number };
 }
 
 export interface AuxiliaryCatalogRecommendationItem {
@@ -30,6 +32,7 @@ export interface AuxiliaryCatalogRecommendationItem {
 export interface AuxiliaryCatalogRecommendationResponse {
   exams?: AuxiliaryCatalogRecommendationItem[];
   labTests?: AuxiliaryCatalogRecommendationItem[];
+  procedures?: AuxiliaryCatalogRecommendationItem[];
   unavailableNeeds?: string[];
 }
 
@@ -57,22 +60,28 @@ function formatEntry(entry: AuxiliaryCatalogEntry): string {
 function prioritizeGeneralItems(items: MedicalItem[]): MedicalItem[] {
   return [...items].sort((left, right) => (
     Number(isRestrictedMedicalCatalogItem(left)) - Number(isRestrictedMedicalCatalogItem(right))
+    || left.name.localeCompare(right.name, 'zh-CN')
+    || (left.id || '').localeCompare(right.id || '')
   ));
 }
 
 export function buildInstitutionAuxiliaryCatalogContext(
   items: MedicalItem[] = medicalDataService.getAllItems(),
-  requestedTypes: Array<'exam' | 'lab_test'> = ['exam', 'lab_test'],
+  requestedTypes: AuxiliaryCatalogType[] = ['exam', 'lab_test'],
   options: InstitutionAuxiliaryCatalogOptions = {},
 ): InstitutionAuxiliaryCatalogContext {
   const eligibleItems = options.includeRestricted
     ? items
     : items.filter((item) => !isRestrictedMedicalCatalogItem(item));
+  const includeProcedure = requestedTypes.includes('procedure');
   const exams = requestedTypes.includes('exam')
     ? prioritizeGeneralItems(eligibleItems.filter((item) => item.category === '检查'))
     : [];
   const labTests = requestedTypes.includes('lab_test')
     ? prioritizeGeneralItems(eligibleItems.filter((item) => item.category === '检验'))
+    : [];
+  const procedures = includeProcedure
+    ? prioritizeGeneralItems(eligibleItems.filter((item) => item.category === '治疗'))
     : [];
   const entries: AuxiliaryCatalogEntry[] = [
     ...exams.map((item, index) => ({
@@ -85,27 +94,42 @@ export function buildInstitutionAuxiliaryCatalogContext(
       type: 'lab_test' as const,
       item,
     })),
+    ...procedures.map((item, index) => ({
+      ref: `P${String(index + 1).padStart(3, '0')}`,
+      type: 'procedure' as const,
+      item,
+    })),
   ];
 
   const examLines = entries.filter((entry) => entry.type === 'exam').map(formatEntry);
   const labLines = entries.filter((entry) => entry.type === 'lab_test').map(formatEntry);
+  const procedureLines = entries.filter((entry) => entry.type === 'procedure').map(formatEntry);
+  const promptLines = [
+    '格式：ref|项目名称[|组合][|受限：适用条件]；未标记即通用单项',
+    '【检查目录】',
+    examLines.length ? examLines.join('\n') : '无',
+    '【检验目录】',
+    labLines.length ? labLines.join('\n') : '无',
+  ];
+  if (includeProcedure) {
+    promptLines.push('【处置目录】', procedureLines.length ? procedureLines.join('\n') : '无');
+  }
+
   return {
     entries,
-    counts: { exam: examLines.length, labTest: labLines.length },
-    promptContext: [
-      '格式：ref|项目名称[|组合][|受限：适用条件]；未标记即通用单项',
-      '【检查目录】',
-      examLines.length ? examLines.join('\n') : '无',
-      '【检验目录】',
-      labLines.length ? labLines.join('\n') : '无',
-    ].join('\n'),
+    counts: {
+      exam: examLines.length,
+      labTest: labLines.length,
+      ...(includeProcedure ? { procedure: procedureLines.length } : {}),
+    },
+    promptContext: promptLines.join('\n'),
   };
 }
 
 export function mapAuxiliaryCatalogRecommendations(
   response: AuxiliaryCatalogRecommendationResponse,
   context: InstitutionAuxiliaryCatalogContext,
-  requestedTypes: Array<'exam' | 'lab_test'>,
+  requestedTypes: AuxiliaryCatalogType[],
   normalize: (rec: Partial<TreatmentRecommendation>) => TreatmentRecommendation,
 ): TreatmentRecommendation[] {
   const byRef = new Map(context.entries.map((entry) => [entry.ref, entry]));
@@ -113,7 +137,7 @@ export function mapAuxiliaryCatalogRecommendations(
 
   const mapItems = (
     items: AuxiliaryCatalogRecommendationItem[] | undefined,
-    expectedType: 'exam' | 'lab_test',
+    expectedType: AuxiliaryCatalogType,
   ): TreatmentRecommendation[] => {
     if (!requestedTypes.includes(expectedType) || !Array.isArray(items)) return [];
     return items.flatMap((recommendation) => {
@@ -155,5 +179,6 @@ export function mapAuxiliaryCatalogRecommendations(
   return [
     ...mapItems(response.exams, 'exam'),
     ...mapItems(response.labTests, 'lab_test'),
+    ...mapItems(response.procedures, 'procedure'),
   ];
 }

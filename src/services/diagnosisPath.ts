@@ -5,6 +5,7 @@ import type {
   DiagnosisPathOption,
 } from '../types/consultationAssist';
 import { medicalDataService } from './medicalData';
+import { REDACTED_PATIENT_NAME } from '@shared/lib/patientNameRedaction';
 
 export interface DiagnosisPathNode {
   name: string;
@@ -522,7 +523,7 @@ async function fetchDiagnosisPathFromLLM(
     {
       role: 'user',
       content: PROMPTS.consultation.diagnosisPathReasoning.buildUserPrompt({
-        patientName: context.patientName,
+        patientName: REDACTED_PATIENT_NAME,
         gender: context.gender,
         age: context.age,
         chiefComplaint: context.chiefComplaint,

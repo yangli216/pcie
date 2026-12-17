@@ -21,12 +21,21 @@ vi.mock('./aiTrace', () => ({
   updateAiTraceRequestPayload: vi.fn(),
 }));
 
-import { chat, chatStream, transcribeAudio } from './llm';
+import {
+  chat,
+  chatStream,
+  transcribeAudio,
+} from './llm';
 import { setFeedbackActor, clearFeedbackActor } from './feedbackContext';
+import {
+  clearActiveOutboundPatientName,
+  setActiveOutboundPatientName,
+} from '@shared/lib/patientNameRedaction';
 
 describe('server-managed LLM routing', () => {
   beforeEach(() => {
     clearFeedbackActor();
+    clearActiveOutboundPatientName();
     mocks.regionalPost.mockReset();
     mocks.createRegionalSSE.mockReset();
   });
@@ -155,5 +164,42 @@ describe('server-managed LLM routing', () => {
     const blob = new Blob(['audio'], { type: 'audio/webm' });
     await expect(transcribeAudio(blob)).resolves.toBe('transcript');
     expect(mocks.regionalPost).toHaveBeenCalledWith('/v1/ai/speech/transcribe', expect.objectContaining({ audio: 'encoded' }));
+  });
+
+  it('redacts active patient name from outbound chat and chatStream without mutating caller messages', async () => {
+    mocks.regionalPost.mockResolvedValue({ content: 'ok' });
+    mocks.createRegionalSSE.mockResolvedValue(undefined);
+    setActiveOutboundPatientName('张三');
+
+    const inputMessages = [
+      { role: 'system' as const, content: '请保持严谨。' },
+      { role: 'user' as const, content: '患者张三，主诉：张三今日咳嗽3天' },
+    ];
+
+    await chat(inputMessages);
+    expect(mocks.regionalPost).toHaveBeenCalledWith(
+      '/v1/ai/chat',
+      expect.objectContaining({
+        messages: [
+          { role: 'system', content: '请保持严谨。' },
+          { role: 'user', content: '患者[姓名]，主诉：[姓名]今日咳嗽3天' },
+        ],
+      }),
+    );
+    expect(inputMessages[1].content).toBe('患者张三，主诉：张三今日咳嗽3天');
+
+    await chatStream(inputMessages, vi.fn());
+    expect(mocks.createRegionalSSE).toHaveBeenCalledWith(
+      '/v1/ai/chat',
+      expect.objectContaining({
+        messages: [
+          { role: 'system', content: '请保持严谨。' },
+          { role: 'user', content: '患者[姓名]，主诉：[姓名]今日咳嗽3天' },
+        ],
+      }),
+      expect.any(Function),
+    );
+
+    clearActiveOutboundPatientName();
   });
 });

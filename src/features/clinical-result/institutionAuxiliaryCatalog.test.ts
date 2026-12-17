@@ -111,4 +111,35 @@ describe('institutionAuxiliaryCatalog', () => {
 
     expect(restrictedContext.entries.map((entry) => entry.item.id)).toEqual(['general']);
   });
+
+  it('deterministically sorts catalog items and supports optional procedure catalog mapping', () => {
+    const procContext = buildInstitutionAuxiliaryCatalogContext([
+      { id: 'proc-2', code: 'P2', name: '雾化吸入', category: '治疗' },
+      { id: 'proc-1', code: 'P1', name: '普通针刺', category: '治疗' },
+      { id: 'lab-1', code: 'L1', name: '血常规', category: '检验' },
+    ], ['lab_test', 'procedure']);
+
+    expect(context.counts).toEqual({ exam: 1, labTest: 1 });
+    expect(context.promptContext).not.toContain('【处置目录】');
+    expect(procContext.counts).toEqual({ exam: 0, labTest: 1, procedure: 2 });
+    expect(procContext.promptContext).toContain('【处置目录】');
+    expect(procContext.entries.filter((e) => e.type === 'procedure').map((e) => `${e.ref}|${e.item.name}`)).toEqual([
+      'P001|普通针刺',
+      'P002|雾化吸入',
+    ]);
+
+    const mapped = mapAuxiliaryCatalogRecommendations({
+      procedures: [{
+        catalogRef: 'P001',
+        goal: '缓解局部肌肉疼痛',
+        goalGroup: '对症处置',
+        goalGroupPurpose: '改善局部症状',
+        necessity: 'core',
+        reason: '结合局部疼痛体征进行对症处置',
+      }],
+    }, procContext, ['lab_test', 'procedure'], normalize);
+
+    expect(mapped).toHaveLength(1);
+    expect(mapped[0]).toMatchObject({ type: 'procedure', name: '普通针刺', matchedItem: { id: 'proc-1' } });
+  });
 });

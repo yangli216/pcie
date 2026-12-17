@@ -25,6 +25,11 @@ import {
   summarizeText,
 } from './llm/payload';
 import { formatUserFacingError } from '@shared/lib/errorMessages';
+import {
+  getActiveOutboundPatientName,
+  redactPatientNameInMessages,
+  REDACTED_PATIENT_NAME,
+} from '@shared/lib/patientNameRedaction';
 
 export type { ChatMessage, ChatRole, LLMConfigOverride, RetryConfig };
 export { DEFAULT_LLM_CONFIG, DEFAULT_RETRY_CONFIG, getLLMConfig, getReviewerLLMConfig };
@@ -88,10 +93,11 @@ export async function chatStream(
   customConfig?: LLMConfigOverride
 ): Promise<void> {
   {
-    const payloadMessages = createPayloadMessages(messages);
+    const safeMessages = redactPatientNameInMessages(messages, getActiveOutboundPatientName());
+    const payloadMessages = createPayloadMessages(safeMessages);
     const traceScene = customConfig?.traceContext?.scene || 'chat';
     const traceSourceModule = customConfig?.traceContext?.sourceModule || 'llm';
-    const requestSummary = buildChatRequestSummary(messages);
+    const requestSummary = buildChatRequestSummary(safeMessages);
     const trace = beginAiTrace({
       channel: 'chat',
       scene: traceScene,
@@ -168,10 +174,11 @@ export async function chat(
   customConfig?: LLMConfigOverride
 ): Promise<string> {
   {
-    const payloadMessages = createPayloadMessages(messages);
+    const safeMessages = redactPatientNameInMessages(messages, getActiveOutboundPatientName());
+    const payloadMessages = createPayloadMessages(safeMessages);
     const traceScene = customConfig?.traceContext?.scene || 'chat';
     const traceSourceModule = customConfig?.traceContext?.sourceModule || 'llm';
-    const requestSummary = buildChatRequestSummary(messages);
+    const requestSummary = buildChatRequestSummary(safeMessages);
     const trace = beginAiTrace({
       channel: 'chat',
       scene: traceScene,
@@ -281,7 +288,10 @@ export interface RiskAnalysisItem {
 }
 
 export async function analyzePatientRisks(patientData: any, apiKey?: string): Promise<RiskAnalysisItem[]> {
-  const normalizedPatientData = normalizeRiskAnalysisPatientContext(patientData);
+  const normalizedPatientData = {
+    ...normalizeRiskAnalysisPatientContext(patientData),
+    patientName: REDACTED_PATIENT_NAME,
+  };
   const messages: ChatMessage[] = [
     { role: 'system', content: PROMPTS.consultation.patientRiskAnalysis.system },
     { role: 'user', content: PROMPTS.consultation.patientRiskAnalysis.buildUserPrompt(normalizedPatientData) }

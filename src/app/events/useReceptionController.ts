@@ -21,10 +21,15 @@ import type {
 import type { AppPatient } from '@/types/appState';
 import type { PatientMemoryBrief } from '@entities/patient-memory';
 import {
+  clearActiveOutboundPatientName,
+  setActiveOutboundPatientName,
+} from '@shared/lib/patientNameRedaction';
+import {
   buildPatientContext,
   getPatientContextAnchorId,
   getPatientContextHistory,
   getPatientContextId,
+  getPatientContextName,
   getPatientContextVisitId,
 } from '@/utils/patientContext';
 import {
@@ -306,6 +311,7 @@ export function useReceptionController(options: ReceptionControllerOptions) {
     receptionSession.reset();
     activeReceptionPromise = null;
     activeReceptionPatientId = null;
+    clearActiveOutboundPatientName();
     medicalDataService.clearAvailableExamLabItems();
   }
 
@@ -528,6 +534,7 @@ export function useReceptionController(options: ReceptionControllerOptions) {
         }
         clearVoiceStateWhenPatientSwitches(currentPatient.value, nextPatient);
         currentPatient.value = nextPatient;
+        setActiveOutboundPatientName(getPatientContextName(currentPatient.value));
         void syncPatientMemoryState(flowVersion, currentPatient.value);
 
         await openReceptionCapsule();
@@ -631,6 +638,7 @@ export function useReceptionController(options: ReceptionControllerOptions) {
       receptionEnsured: currentPatient.value?.receptionEnsured ?? currentPatient.value?._receptionEnsured,
       overrides,
     });
+    setActiveOutboundPatientName(getPatientContextName(currentPatient.value));
   }
 
   async function showPatientRisks(data: PatientRisksPayload): Promise<void> {
@@ -666,6 +674,7 @@ export function useReceptionController(options: ReceptionControllerOptions) {
       }
       clearVoiceStateWhenPatientSwitches(currentPatient.value, nextPatient);
       currentPatient.value = nextPatient;
+      setActiveOutboundPatientName(getPatientContextName(currentPatient.value));
       void syncPatientMemoryState(flowVersion, currentPatient.value);
       receptionSession.startAssessing();
 

@@ -1,6 +1,7 @@
 import type { InpatientEmrContext, InpatientEmrTemplateField } from '../types';
 import type { HisOutpatientMedicalRecord } from '@/services/his';
 import { isAdmissionTemplate } from './inpatientEmrTemplate';
+import { REDACTED_PATIENT_NAME } from '@shared/lib/patientNameRedaction';
 
 export const INPATIENT_EMR_TEMPLATE_PARSE_PROMPT = [
   '你是一名住院电子病历模板解析助手。',
@@ -152,7 +153,7 @@ export function buildInpatientEmrGeneratePrompt(
     `FIELD_PROMPTS=${aiFields.map((field) => buildInpatientEmrFieldPrompt(field, context)).join('\n\n---\n\n')}`,
     `HIS_AI_CONTEXT=${JSON.stringify(context.aiContext || null, null, 2)}`,
     `PATIENT_INFO=${JSON.stringify({
-      name: context.registration?.name || '',
+      name: REDACTED_PATIENT_NAME,
       gender: context.registration?.gender || '',
       age: context.registration?.ageText || context.registration?.inHospitalAgeText || '',
       inpatientNo: context.registration?.inpatientNo || '',

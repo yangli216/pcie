@@ -194,7 +194,8 @@ export async function generateVoiceTreatmentRecommendations(
         const raw = alignMedicineRecommendationsToInventory(
           assessment.recommendations,
           inventory.items,
-        );
+          inventory.byRef,
+        ).filter((item) => Boolean((item as { name?: string }).name?.trim()));
         return readyResult({
           key: 'medication',
           types: ['medicine'],
@@ -226,11 +227,14 @@ export async function generateVoiceTreatmentRecommendations(
           (response) => {
             const value = parseLLMJson<unknown>(response);
             if (!Array.isArray(value)) throw new Error('药品推荐结果必须是数组');
-            const valid = value.filter((item): item is RawClinicalResultTreatmentRecommendationInput => (
-              Boolean(item) && typeof item === 'object' && !Array.isArray(item)
-              && typeof (item as { name?: unknown }).name === 'string'
-              && Boolean((item as { name: string }).name.trim())
-            ));
+            const valid = value.filter((item): item is RawClinicalResultTreatmentRecommendationInput => {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+              const record = item as { name?: unknown; catalogRef?: unknown; ref?: unknown };
+              const hasName = typeof record.name === 'string' && Boolean(record.name.trim());
+              const hasRef = (typeof record.catalogRef === 'string' && Boolean(record.catalogRef.trim()))
+                || (typeof record.ref === 'string' && Boolean(record.ref.trim()));
+              return hasName || hasRef;
+            });
             if (value.length > 0 && valid.length === 0) {
               throw new Error('药品推荐候选格式均无效');
             }
@@ -243,7 +247,8 @@ export async function generateVoiceTreatmentRecommendations(
       const raw = alignMedicineRecommendationsToInventory(
         recommendations,
         inventory.items,
-      );
+        inventory.byRef,
+      ).filter((item) => Boolean((item as { name?: string }).name?.trim()));
       return readyResult({
         key: 'medication',
         types: ['medicine'],

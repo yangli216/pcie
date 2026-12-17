@@ -3,6 +3,8 @@ import type { HisAdapter } from '@/services/his';
 import { medicalDataService } from '@/services/medicalData';
 import {
   alignMedicineRecommendationsToInventory,
+  buildMedicineInventoryCatalogEntries,
+  extractFormulationSpecForPrompt,
   findUnmatchedMedicineInventoryIntentNames,
   formatAvailableMedicineInventoryCandidatesPrompt,
   formatAvailableMedicineInventoryPrompt,
@@ -59,62 +61,94 @@ describe('available medicine inventory AI context', () => {
     })]);
 
     const prompt = formatAvailableMedicineInventoryPrompt(catalog);
-    expect(prompt).toContain('脯氨酸恒格列净片｜10mg*10片/盒');
+    expect(prompt).toContain('M001|脯氨酸恒格列净片|10mg');
+    expect(prompt).not.toContain('10片/盒');
     expect(prompt).not.toContain('可用库存');
     expect(prompt).not.toContain('15盒');
     expect(prompt).not.toContain('☆');
+    expect(prompt).toContain('catalogRef');
     expect(prompt).toContain('目录内临床等效药');
     expect(prompt).toContain('规范通用名');
   });
 
-  it('deduplicates prompt-only entries by cleaned medicine name and spec', () => {
+  it('deduplicates and folds entries by cleaned medicine name and formulation spec', () => {
     const catalog = [
       {
         productId: 'med-a',
-        productName: ' ☆生脉饮',
-        spec: '10支/盒',
+        productName: ' ☆阿莫西林胶囊',
+        spec: '0.25g*24粒/盒',
         availableQuantity: 10,
         storeIds: ['store-a'],
         storeNames: ['西药房'],
       },
       {
         productId: 'med-b',
-        productName: '⊙生脉饮',
-        spec: ' 10支/盒 ',
+        productName: '⊙阿莫西林胶囊',
+        spec: '0.25g*12粒/盒',
         availableQuantity: 20,
         storeIds: ['store-a'],
         storeNames: ['西药房'],
       },
     ];
 
+    const { entries, byRef } = buildMedicineInventoryCatalogEntries(catalog);
     const prompt = formatAvailableMedicineInventoryPrompt(catalog);
     const candidatesPrompt = formatAvailableMedicineInventoryCandidatesPrompt(catalog);
 
     expect(catalog).toHaveLength(2);
-    expect(prompt.match(/^- 生脉饮｜10支\/盒$/gmu)).toHaveLength(1);
-    expect(candidatesPrompt.match(/^- 生脉饮｜10支\/盒$/gmu)).toHaveLength(1);
+    expect(entries).toHaveLength(1);
+    expect(byRef.M001?.items.map((item) => item.productId)).toEqual(['med-b', 'med-a']);
+    expect(prompt.match(/^- M001\|阿莫西林胶囊\|0\.25g$/gmu)).toHaveLength(1);
+    expect(candidatesPrompt.match(/^- M001\|阿莫西林胶囊\|0\.25g$/gmu)).toHaveLength(1);
     expect(prompt).not.toMatch(/[☆⊙]/u);
+    expect(extractFormulationSpecForPrompt('5mg/5ml*10支/盒')).toBe('5mg/5ml');
+    expect(extractFormulationSpecForPrompt('0.9% 250ml/袋')).toBe('0.9% 250ml');
   });
 
-  it('aligns inventory hits and keeps a clean standard-name fallback', () => {
+  it('aligns inventory hits by catalogRef and keeps a clean standard-name fallback', () => {
+    const inventory = [
+      {
+        productId: 'med-1',
+        productName: '脯氨酸恒格列净片',
+        spec: '10mg*10片/盒',
+        unit: '盒',
+        availableQuantity: 15,
+        storeIds: ['1760'],
+        storeNames: ['西药房'],
+      },
+      {
+        productId: 'med-2',
+        productName: '阿莫西林胶囊',
+        spec: '0.25g*24粒/盒',
+        unit: '盒',
+        availableQuantity: 30,
+        storeIds: ['1760'],
+        storeNames: ['西药房'],
+      },
+    ];
+    const { byRef } = buildMedicineInventoryCatalogEntries(inventory);
     const aligned = alignMedicineRecommendationsToInventory([
+      { type: 'medicine', catalogRef: 'M001', name: '阿莫西林', spec: '0.25g' },
+      { type: 'medicine', catalogRef: 'm002', name: '恒格列净' },
       { type: 'medicine', name: ' ☆脯氨酸恒格列净片', spec: '10mg' },
       { type: 'medicine', name: '厄贝沙坦片' },
-    ], [{
-      productId: 'med-1',
-      productName: '脯氨酸恒格列净片',
-      spec: '10mg*10片/盒',
-      unit: '盒',
-      availableQuantity: 15,
-      storeIds: ['1760'],
-      storeNames: ['西药房'],
-    }]);
+    ], inventory, byRef);
 
     expect(aligned[0]).toMatchObject({
+      catalogRef: 'M001',
+      name: '阿莫西林胶囊',
+      spec: '0.25g*24粒/盒',
+    });
+    expect(aligned[1]).toMatchObject({
+      catalogRef: 'M002',
       name: '脯氨酸恒格列净片',
       spec: '10mg*10片/盒',
     });
-    expect(aligned[1].name).toBe('厄贝沙坦片');
+    expect(aligned[2]).toMatchObject({
+      name: '脯氨酸恒格列净片',
+      spec: '10mg*10片/盒',
+    });
+    expect(aligned[3].name).toBe('厄贝沙坦片');
   });
 
   it('requires a compatible strength when the same medicine has multiple inventory specs', () => {
@@ -168,7 +202,7 @@ describe('available medicine inventory AI context', () => {
 
     expect(candidates.map((item) => item.productId)).toEqual(['amoxicillin']);
     expect(findUnmatchedMedicineInventoryIntentNames(inventory, intents)).toEqual(['对乙酰氨基酚']);
-    expect(formatAvailableMedicineInventoryCandidatesPrompt(candidates)).toContain('阿莫西林胶囊｜0.25g*24粒/盒');
+    expect(formatAvailableMedicineInventoryCandidatesPrompt(candidates)).toContain('M001|阿莫西林胶囊|0.25g');
     expect(formatAvailableMedicineInventoryCandidatesPrompt(candidates)).not.toContain('可用库存');
   });
 

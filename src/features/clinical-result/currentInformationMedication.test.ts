@@ -215,21 +215,47 @@ describe('current information medication assessment', () => {
     expect(added.selected).toBe(true);
   });
 
-  it('builds one strict prescription prompt with the complete available inventory', () => {
+  it('builds one strict prescription prompt with redacted patient name and system catalog support', () => {
     const prompt = buildCurrentInformationMedicationPrompt(true);
     const user = prompt.buildUserPrompt({
-      patientName: '患儿', gender: '女', age: '3岁', diagnosisName: '急性上呼吸道感染', diagnosisCode: 'J06.900',
+      patientName: '张患儿', gender: '女', age: '3岁', diagnosisName: '急性上呼吸道感染', diagnosisCode: 'J06.900',
       chiefComplaint: '发热', clinicalContext: '青霉素过敏；体重15kg',
-      availableMedicineInventory: '【当前可用发药药房有效库存目录】\n- 复方对乙酰氨基酚片（II）｜1片*10片/盒',
+      availableMedicineInventory: '【当前可用发药药房有效库存目录】\n- M001|复方对乙酰氨基酚片（II）|1片',
     });
+    expect(user).toContain('患者，女，3岁');
+    expect(user).not.toContain('张患儿');
     expect(user).toContain('青霉素过敏；体重15kg');
-    expect(user).toContain('复方对乙酰氨基酚片（II）｜1片*10片/盒');
+    expect(user).toContain('M001|复方对乙酰氨基酚片（II）|1片');
+    expect(prompt.buildUserPrompt({
+      patientName: '张患儿', gender: '女', age: '3岁', diagnosisName: '急性上呼吸道感染', diagnosisCode: 'J06.900',
+      chiefComplaint: '发热',
+    })).toContain('见 system 消息末尾目录');
     expect(prompt.system).toContain('院内完整有效库存');
+    expect(prompt.system).toContain('catalogRef');
     expect(prompt.system).toContain('药品名称和规格必须与目录完全一致');
     expect(prompt.system).toContain('不能套用成人剂量');
     expect(prompt.system).toContain('只允许 purpose=symptomatic');
-    expect(prompt.system).toContain('不返回 JSON 数组');
     expect(prompt.system).not.toContain('推荐3-5个药品');
+  });
+
+  it('parses catalogRef-only medicine entries for downstream inventory alignment', () => {
+    const result = parseCurrentInformationMedicationResult(response([
+      {
+        catalogRef: 'M001',
+        purpose: 'symptomatic',
+        eligibility: 'supported',
+        basis: '当前发热',
+        reason: '退热对症',
+        missingEvidence: [],
+      },
+    ]), false);
+    expect(result.recommendations).toHaveLength(1);
+    expect(result.recommendations[0]).toMatchObject({
+      catalogRef: 'M001',
+      type: 'medicine',
+      name: '',
+      purpose: 'symptomatic',
+    });
   });
 
   it('parses every valid medicine returned from the full inventory assessment', () => {

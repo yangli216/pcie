@@ -1,5 +1,8 @@
 # CODE_MAP.md
 
+- **AI 出站患者姓名脱敏**：`shared/lib/patientNameRedaction.ts` + `app/events/useReceptionController.ts` + `services/llm.ts`；在所有发往 `/v1/ai/chat` 的 Prompt 与自由文本中移除或替换真实姓名（≥2 字精确替换、标签兜底替换），不污染本地展示与回写。
+- **静态目录前缀缓存与药品折叠短码**：`features/clinical-result/api/availableMedicineInventory.ts`（名称+制剂规格去包装折叠与 `M001` 短码对齐）、`features/clinical-result/institutionAuxiliaryCatalog.ts`（确定性排序与 `P001` 处置支持）、`features/clinical-result/clinicalResultAiRequest.ts`（静态目录前置到 `system` 末尾、`user` 仅留动态病例）。
+
 慢病药品归类上下文位于 `features/reception-risk/lib/chronicRefillPromptContext.ts`，同次流提示词位于 `features/reception-risk/api/chronicRefillRecord.ts`；只返回相关药品，未归类和无效判断不得进入本次处方。
 
 ## 药品卡片说明书浮窗

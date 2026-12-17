@@ -12,7 +12,7 @@ import {
 
 const CACHE_VERSION = 2;
 const CACHE_PREFIX = 'AVAILABLE_MEDICINE_INVENTORY_V2';
-const FRESH_TTL_MS = 5 * 60 * 1000;
+const FRESH_TTL_MS = 10 * 60 * 1000;
 const STALE_FALLBACK_TTL_MS = 30 * 60 * 1000;
 
 interface InventoryCacheEntry {
@@ -32,8 +32,18 @@ export interface AvailableMedicineInventoryCatalogItem {
   storeNames: string[];
 }
 
+export interface FoldedMedicineCatalogEntry {
+  catalogRef: string;
+  productName: string;
+  formulationSpec?: string;
+  rawSpec?: string;
+  items: AvailableMedicineInventoryCatalogItem[];
+}
+
 export interface AvailableMedicineInventoryContext {
   items: AvailableMedicineInventoryCatalogItem[];
+  entries?: FoldedMedicineCatalogEntry[];
+  byRef?: Record<string, FoldedMedicineCatalogEntry>;
   promptContext: string;
   pharmacyCount: number;
   staleStoreCount: number;
@@ -41,6 +51,8 @@ export interface AvailableMedicineInventoryContext {
 
 export interface MedicineRecommendationLike {
   type?: string;
+  catalogRef?: string;
+  ref?: string;
   name?: string;
   aliases?: string[];
   spec?: string;
@@ -239,7 +251,11 @@ export function mergeAvailableMedicineInventoryCatalog(
   }
 
   return Array.from(merged.values())
-    .sort((left, right) => left.productName.localeCompare(right.productName, 'zh-CN'));
+    .sort((left, right) => (
+      left.productName.localeCompare(right.productName, 'zh-CN')
+      || (left.spec || '').localeCompare(right.spec || '', 'zh-CN')
+      || left.productId.localeCompare(right.productId)
+    ));
 }
 
 function cleanMedicineNameForPrompt(value: string): string {
@@ -253,27 +269,89 @@ function normalizeMedicinePromptIdentityPart(value: string): string {
     .toLocaleLowerCase();
 }
 
+export function extractFormulationSpecForPrompt(spec?: string): string | undefined {
+  const trimmed = (spec || '').trim();
+  if (!trimmed) return undefined;
+  const withoutPackagingMultiplier = trimmed
+    .replace(/\s*[*×✕]\s*\d.*$/u, '')
+    .trim();
+  const withoutOuterContainer = withoutPackagingMultiplier
+    .replace(/\/(?:盒|瓶|袋|板|支|罐|桶|听)\s*$/u, '')
+    .trim();
+  return withoutOuterContainer || undefined;
+}
+
+export function buildMedicineInventoryCatalogEntries(
+  items: AvailableMedicineInventoryCatalogItem[],
+): {
+  entries: FoldedMedicineCatalogEntry[];
+  byRef: Record<string, FoldedMedicineCatalogEntry>;
+} {
+  const groups = new Map<string, {
+    productName: string;
+    formulationSpec?: string;
+    items: AvailableMedicineInventoryCatalogItem[];
+  }>();
+
+  for (const item of items) {
+    const productName = cleanMedicineNameForPrompt(item.productName);
+    if (!productName) continue;
+    const formulationSpec = extractFormulationSpecForPrompt(item.spec);
+    const identity = [
+      normalizeMedicinePromptIdentityPart(productName),
+      normalizeMedicinePromptIdentityPart(formulationSpec || ''),
+    ].join('|');
+    const existing = groups.get(identity);
+    if (existing) {
+      existing.items.push(item);
+      continue;
+    }
+    groups.set(identity, {
+      productName,
+      formulationSpec,
+      items: [item],
+    });
+  }
+
+  const sortedGroups = Array.from(groups.values())
+    .map((group) => ({
+      ...group,
+      items: [...group.items].sort((left, right) => (
+        right.availableQuantity - left.availableQuantity
+        || left.productId.localeCompare(right.productId)
+      )),
+    }))
+    .sort((left, right) => (
+      left.productName.localeCompare(right.productName, 'zh-CN')
+      || (left.formulationSpec || '').localeCompare(right.formulationSpec || '', 'zh-CN')
+      || (left.items[0]?.productId || '').localeCompare(right.items[0]?.productId || '')
+    ));
+
+  const entries: FoldedMedicineCatalogEntry[] = [];
+  const byRef: Record<string, FoldedMedicineCatalogEntry> = {};
+  sortedGroups.forEach((group, index) => {
+    const catalogRef = `M${String(index + 1).padStart(3, '0')}`;
+    const entry: FoldedMedicineCatalogEntry = {
+      catalogRef,
+      productName: group.productName,
+      formulationSpec: group.formulationSpec,
+      rawSpec: group.items[0]?.spec,
+      items: group.items,
+    };
+    entries.push(entry);
+    byRef[catalogRef] = entry;
+  });
+
+  return { entries, byRef };
+}
+
 function buildAvailableMedicineInventoryPromptLines(
   items: AvailableMedicineInventoryCatalogItem[],
 ): string[] {
-  const seen = new Set<string>();
-  const lines: string[] = [];
-
-  for (const item of items) {
-    const name = cleanMedicineNameForPrompt(item.productName);
-    if (!name) continue;
-    const spec = item.spec?.trim() || '';
-    const identity = [
-      normalizeMedicinePromptIdentityPart(name),
-      normalizeMedicinePromptIdentityPart(spec),
-    ].join('|');
-    if (seen.has(identity)) continue;
-
-    seen.add(identity);
-    lines.push(`- ${name}${spec ? `｜${spec}` : ''}`);
-  }
-
-  return lines;
+  const { entries } = buildMedicineInventoryCatalogEntries(items);
+  return entries.map((entry) => (
+    `- ${entry.catalogRef}|${entry.productName}${entry.formulationSpec ? `|${entry.formulationSpec}` : ''}`
+  ));
 }
 
 function normalizeMedicineLookupText(value: string): string {
@@ -386,20 +464,69 @@ function findInventoryMedicine(
   return nameMatches.length === 1 ? nameMatches[0] : null;
 }
 
+function normalizeCatalogEntriesMap(
+  entriesOrByRef?: FoldedMedicineCatalogEntry[] | Record<string, FoldedMedicineCatalogEntry>,
+): Record<string, FoldedMedicineCatalogEntry> | null {
+  if (!entriesOrByRef) return null;
+  const map: Record<string, FoldedMedicineCatalogEntry> = {};
+  if (Array.isArray(entriesOrByRef)) {
+    for (const entry of entriesOrByRef) {
+      map[entry.catalogRef.toUpperCase()] = entry;
+    }
+    return map;
+  }
+  for (const [key, entry] of Object.entries(entriesOrByRef)) {
+    map[key.toUpperCase()] = entry;
+  }
+  return map;
+}
+
 export function alignMedicineRecommendationsToInventory<T>(
   recommendations: T[],
   inventory: AvailableMedicineInventoryCatalogItem[],
+  entriesOrByRef?: FoldedMedicineCatalogEntry[] | Record<string, FoldedMedicineCatalogEntry>,
 ): T[] {
+  let cachedByRef = normalizeCatalogEntriesMap(entriesOrByRef);
+  const resolveByRef = (ref: string): FoldedMedicineCatalogEntry | undefined => {
+    if (!cachedByRef) {
+      cachedByRef = buildMedicineInventoryCatalogEntries(inventory).byRef;
+    }
+    return cachedByRef[ref.trim().toUpperCase()];
+  };
+
   return recommendations.map((recommendation) => {
     if (!recommendation || typeof recommendation !== 'object') return recommendation;
     const record = recommendation as T & Record<string, unknown>;
     const type = typeof record.type === 'string' ? record.type : undefined;
+    const rawCatalogRef = typeof record.catalogRef === 'string'
+      ? record.catalogRef
+      : typeof record.ref === 'string'
+        ? record.ref
+        : '';
+    const catalogRef = rawCatalogRef.trim();
     const name = typeof record.name === 'string' ? record.name : '';
     const aliases = Array.isArray(record.aliases)
       ? record.aliases.filter((item): item is string => typeof item === 'string')
       : undefined;
     const spec = typeof record.spec === 'string' ? record.spec : undefined;
     if (type && type !== 'medicine') return recommendation;
+
+    if (catalogRef) {
+      const matchedEntry = resolveByRef(catalogRef);
+      if (matchedEntry && matchedEntry.items.length > 0) {
+        const matchedItem = findInventoryMedicine(
+          { type, name: name || matchedEntry.productName, aliases, spec: spec || matchedEntry.rawSpec },
+          matchedEntry.items,
+        ) || matchedEntry.items[0];
+        return {
+          ...record,
+          catalogRef: matchedEntry.catalogRef,
+          name: matchedItem.productName,
+          spec: matchedItem.spec || spec,
+        } as T;
+      }
+    }
+
     if (!name.trim()) return recommendation;
     const matched = findInventoryMedicine({ type, name, aliases, spec }, inventory);
     if (!matched) {
@@ -425,7 +552,7 @@ export function formatAvailableMedicineInventoryPrompt(
     '【当前可用发药药房有效库存目录】',
     ...(lines.length > 0 ? lines : ['- 当前未取得可用库存药品']),
     '药品推荐顺序必须是：①优先选择目录内同品同规格；②同品不可用时选择目录内临床等效药；③只有目录内既无同品也无合适等效药时，才返回规范通用名作为无库存参考。',
-    '库存命中项必须保持目录中的药品名称和规格；无库存参考不得写商品名，不得声称院内有库存。',
+    '库存命中项请返回对应 catalogRef（如 M001）并保持目录中的药品名称和制剂规格一致；无库存参考不得写商品名，不填写 catalogRef，不得声称院内有库存。',
   ].join('\n');
 }
 
@@ -436,7 +563,7 @@ export function formatAvailableMedicineInventoryCandidatesPrompt(
   return [
     '【与当前报告处置结论精确匹配的院内有效库存候选】',
     ...(lines.length > 0 ? lines : ['- 未命中院内有效库存候选']),
-    '仅可从以上候选中选择院内库存药品；候选以外的药品不得声称院内有库存。',
+    '仅可从以上候选中选择院内库存药品，并返回对应 catalogRef（如 M001）；候选以外的药品不得声称院内有库存。',
   ].join('\n');
 }
 
@@ -462,6 +589,8 @@ export async function loadAvailableMedicineInventoryContext(
   if (storeIds.length === 0) {
     return {
       items: [],
+      entries: [],
+      byRef: {},
       promptContext: formatAvailableMedicineInventoryPrompt([]),
       pharmacyCount: 0,
       staleStoreCount: 0,
@@ -488,12 +617,15 @@ export async function loadAvailableMedicineInventoryContext(
   });
 
   const items = mergeAvailableMedicineInventoryCatalog(loadedItems);
+  const { entries, byRef } = buildMedicineInventoryCatalogEntries(items);
 
   // 自动将当前拥有的真实库存有货产品同步给药品标准目录匹配服务
   medicalDataService.setActiveInStockProductIds(items.map((item) => item.productId));
 
   return {
     items,
+    entries,
+    byRef,
     promptContext: formatAvailableMedicineInventoryPrompt(items),
     pharmacyCount: storeIds.length,
     staleStoreCount,

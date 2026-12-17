@@ -26,7 +26,7 @@ export interface ClinicalResultTreatmentPromptParams {
   medicineRecommendationPolicy?: 'not-needed' | 'candidates-only' | 'standard-name-only' | 'candidates-or-standard-reference';
   unavailableMedicineReferences?: string[];
   availableExamLabCatalog?: string;
-  requestedTypes?: Array<'exam' | 'lab_test'>;
+  requestedTypes?: Array<'exam' | 'lab_test' | 'procedure'>;
   explicitItemNames?: string[];
 }
 
@@ -168,11 +168,23 @@ export function buildClinicalResultTreatmentRequestSpec(
 ): ClinicalResultTreatmentRequestSpec {
   const resolvedTrace = resolveTraceBase(traceBase);
   const trace = TREATMENT_TRACE_BY_KIND[kind];
+  const staticCatalogSections = [
+    params.availableMedicineInventory?.trim(),
+    params.availableExamLabCatalog?.trim(),
+  ].filter((section): section is string => Boolean(section));
+  const systemContent = staticCatalogSections.length > 0
+    ? `${prompt.system.trimEnd()}\n\n${staticCatalogSections.join('\n\n')}`
+    : prompt.system;
+  const dynamicUserParams: ClinicalResultTreatmentPromptParams = {
+    ...params,
+    availableMedicineInventory: undefined,
+    availableExamLabCatalog: undefined,
+  };
   return {
     kind,
     messages: [
-      { role: 'system', content: prompt.system },
-      { role: 'user', content: prompt.buildUserPrompt(params) },
+      { role: 'system', content: systemContent },
+      { role: 'user', content: prompt.buildUserPrompt(dynamicUserParams) },
     ],
     config: {
       traceContext: {

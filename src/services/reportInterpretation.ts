@@ -33,6 +33,7 @@ import {
   getPatientContextPastMedicalHistory,
 } from '../utils/patientContext';
 import { formatUserFacingError } from '@shared/lib/errorMessages';
+import { redactPatientNameInMessages } from '@shared/lib/patientNameRedaction';
 import {
   buildConsultationSelectionSnapshot,
   buildReportInterpretationUserLogSnapshot,
@@ -926,6 +927,27 @@ export function formatPatientSummary(patient: ReportInterpretationPatientProfile
   return summary || '未提供患者背景，仅基于报告原文解读。';
 }
 
+function formatPatientSummaryForAi(patient: ReportInterpretationPatientProfile | null): string {
+  if (!patient) {
+    return '未提供患者背景，仅基于报告原文解读。';
+  }
+
+  const base = [patient.genderText, patient.ageText]
+    .map((item) => normalizeText(item))
+    .filter(Boolean);
+
+  const supplements = [
+    patient.diagnosis ? `当前诊断：${patient.diagnosis}` : '',
+    patient.chiefComplaint ? `主诉：${patient.chiefComplaint}` : '',
+    patient.historyOfPresentIllness ? `现病史：${patient.historyOfPresentIllness}` : '',
+    patient.pastMedicalHistory ? `既往史：${patient.pastMedicalHistory}` : '',
+    patient.allergyHistory ? `过敏史：${patient.allergyHistory}` : '',
+  ].filter(Boolean);
+
+  const summary = [...base, ...supplements].join('；');
+  return summary || '未提供患者背景，仅基于报告原文解读。';
+}
+
 function buildFallbackPayload(request: ReportInterpretationResolvedRequest): ReportInterpretationWindowPayload {
   const insight = analyzeReportQuery(request);
   const followUpAssessment = buildFallbackFollowUpAssessment(request, insight);
@@ -1077,7 +1099,7 @@ export async function buildReportInterpretationPayload(
   }
   const fallback = buildFallbackPayload(request);
   const reportInsights = analyzeReportQuery(request);
-  const messages: ChatMessage[] = [
+  const messages: ChatMessage[] = redactPatientNameInMessages([
     {
       role: 'system',
       content: `${PROMPTS.consultation.reportInterpretation.system}\n${REPORT_CONSISTENCY_INSTRUCTION}`,
@@ -1086,13 +1108,13 @@ export async function buildReportInterpretationPayload(
       role: 'user',
       content: PROMPTS.consultation.reportInterpretation.buildUserPrompt({
         reportKindLabel: request.reportKindLabel,
-        patientSummary: formatPatientSummary(request.patient),
+        patientSummary: formatPatientSummaryForAi(request.patient),
         taskId: request.taskId,
         query: request.query,
         reportHighlights: reportInsights.reportHighlights,
       }) + consistencyPrompt(request.consistencyContext),
     },
-  ];
+  ], request.patient?.patientName);
 
   let result: ReportInterpretationWindowPayload;
   try {

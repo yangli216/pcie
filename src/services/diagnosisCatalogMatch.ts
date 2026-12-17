@@ -26,12 +26,24 @@ export interface AssessDiagnosisCatalogMatchInput<T extends DiagnosisCatalogCand
   catalog: readonly T[];
 }
 
-type ModifierGroup = 'course' | 'laterality' | 'type' | 'etiology';
+type ModifierGroup =
+  | 'course'
+  | 'laterality'
+  | 'type'
+  | 'etiology'
+  | 'severity'
+  | 'nature'
+  | 'resp_tract'
+  | 'gi_tract'
+  | 'spine_segment'
+  | 'limb_joint';
 
 interface ModifierDefinition {
   group: ModifierGroup;
   value: string;
   patterns: RegExp[];
+  stripPatterns?: RegExp[];
+  conflictOnly?: boolean;
 }
 
 interface DiagnosisSemantics {
@@ -51,16 +63,69 @@ interface RankedCandidate<T extends DiagnosisCatalogCandidate> {
   sourceDropsModifiers: ModifierGroup[];
 }
 
+const CONFLICT_ONLY_GROUPS = new Set<ModifierGroup>([
+  'resp_tract',
+  'gi_tract',
+  'spine_segment',
+  'limb_joint',
+]);
+
 const MODIFIER_DEFINITIONS: ModifierDefinition[] = [
+  {
+    group: 'course',
+    value: 'acute_on_chronic',
+    patterns: [/慢性.*(?:急性发作|急性加重|急发)/u, /(?:急性发作|急性加重).*慢性/u],
+    stripPatterns: [/慢性/gu, /急性发作/gu, /急性加重/gu, /急发/gu],
+  },
+  { group: 'course', value: 'subacute', patterns: [/亚急性/u] },
   { group: 'course', value: 'acute', patterns: [/急性/u] },
   { group: 'course', value: 'chronic', patterns: [/慢性/u] },
-  { group: 'laterality', value: 'bilateral', patterns: [/双侧/u, /双眼/u, /双耳/u, /两侧/u] },
+  { group: 'course', value: 'old', patterns: [/陈旧性/u] },
+  {
+    group: 'laterality',
+    value: 'bilateral',
+    patterns: [/双侧/u, /双眼/u, /双耳/u, /两侧/u, /双(?=肺|肾|上肢|下肢|膝|肩|髋|踝)/u],
+    stripPatterns: [/双侧/gu, /双眼/gu, /双耳/gu, /两侧/gu, /双(?=肺|肾|上肢|下肢|膝|肩|髋|踝)/gu],
+  },
+  {
+    group: 'laterality',
+    value: 'unilateral',
+    patterns: [/单侧/u, /单眼/u, /单耳/u, /单(?=肺|肾|上肢|下肢|膝|肩|髋|踝)/u],
+    stripPatterns: [/单侧/gu, /单眼/gu, /单耳/gu, /单(?=肺|肾|上肢|下肢|膝|肩|髋|踝)/gu],
+  },
   { group: 'laterality', value: 'left', patterns: [/左侧/u, /左眼/u, /左耳/u, /左/u] },
   { group: 'laterality', value: 'right', patterns: [/右侧/u, /右眼/u, /右耳/u, /右/u] },
   { group: 'type', value: 'type2', patterns: [/(?:2|Ⅱ|II)型/iu] },
   { group: 'type', value: 'type1', patterns: [/(?:1|Ⅰ|I)型/iu] },
   { group: 'etiology', value: 'primary', patterns: [/原发性/u] },
   { group: 'etiology', value: 'secondary', patterns: [/继发性/u] },
+  { group: 'severity', value: 'mild', patterns: [/轻度/u, /轻型/u] },
+  { group: 'severity', value: 'moderate', patterns: [/中度/u, /中型/u] },
+  { group: 'severity', value: 'severe', patterns: [/重度/u, /重型/u, /危重/u] },
+  { group: 'nature', value: 'benign', patterns: [/良性/u] },
+  { group: 'nature', value: 'malignant', patterns: [/恶性/u] },
+  { group: 'nature', value: 'open', patterns: [/开放性/u] },
+  { group: 'nature', value: 'closed', patterns: [/闭合性/u] },
+  { group: 'resp_tract', value: 'upper', patterns: [/上呼吸道/u], conflictOnly: true },
+  { group: 'resp_tract', value: 'lower', patterns: [/下呼吸道/u], conflictOnly: true },
+  { group: 'gi_tract', value: 'upper', patterns: [/上消化道/u], conflictOnly: true },
+  { group: 'gi_tract', value: 'lower', patterns: [/下消化道/u], conflictOnly: true },
+  { group: 'spine_segment', value: 'cervical', patterns: [/颈椎/u], conflictOnly: true },
+  { group: 'spine_segment', value: 'thoracic', patterns: [/胸椎/u], conflictOnly: true },
+  { group: 'spine_segment', value: 'lumbar', patterns: [/腰椎/u], conflictOnly: true },
+  { group: 'spine_segment', value: 'sacral', patterns: [/骶椎/u], conflictOnly: true },
+  {
+    group: 'limb_joint',
+    value: 'upper_limb',
+    patterns: [/(?:上肢|肩关节|肩周|肘关节|腕关节)/u],
+    conflictOnly: true,
+  },
+  {
+    group: 'limb_joint',
+    value: 'lower_limb',
+    patterns: [/(?:下肢|髋关节|膝关节|踝关节)/u],
+    conflictOnly: true,
+  },
 ];
 
 function normalizeName(value: string): string {
@@ -81,8 +146,11 @@ function parseSemantics(name: string): DiagnosisSemantics {
       && definition.patterns.some((pattern) => pattern.test(normalizedName))
     ) {
       modifiers[definition.group] = definition.value;
-      for (const pattern of definition.patterns) {
-        coreName = coreName.replace(pattern, '');
+      if (!definition.conflictOnly) {
+        const patternsToStrip = definition.stripPatterns || definition.patterns;
+        for (const pattern of patternsToStrip) {
+          coreName = coreName.replace(pattern, '');
+        }
       }
     }
   }
@@ -119,13 +187,38 @@ function compareModifiers(
   const conflicts: ModifierGroup[] = [];
   const targetAddsModifiers: ModifierGroup[] = [];
   const sourceDropsModifiers: ModifierGroup[] = [];
-  const groups: ModifierGroup[] = ['course', 'laterality', 'type', 'etiology'];
+  const groups: ModifierGroup[] = [
+    'course',
+    'laterality',
+    'type',
+    'etiology',
+    'severity',
+    'nature',
+    'resp_tract',
+    'gi_tract',
+    'spine_segment',
+    'limb_joint',
+  ];
 
   for (const group of groups) {
     const sourceValue = source.modifiers[group];
     const targetValue = target.modifiers[group];
+    if (group === 'laterality' && sourceValue && targetValue && sourceValue !== targetValue) {
+      const sourceIsOneSide = sourceValue === 'left' || sourceValue === 'right';
+      const targetIsOneSide = targetValue === 'left' || targetValue === 'right';
+      if (sourceValue === 'unilateral' && targetIsOneSide) {
+        targetAddsModifiers.push(group);
+        continue;
+      }
+      if (sourceIsOneSide && targetValue === 'unilateral') {
+        sourceDropsModifiers.push(group);
+        continue;
+      }
+    }
     if (sourceValue && targetValue && sourceValue !== targetValue) {
       conflicts.push(group);
+    } else if (CONFLICT_ONLY_GROUPS.has(group)) {
+      continue;
     } else if (!sourceValue && targetValue) {
       targetAddsModifiers.push(group);
     } else if (sourceValue && !targetValue) {

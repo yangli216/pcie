@@ -568,7 +568,7 @@ export const PatientRiskAnalysisPrompt = {
       .join('；');
 
     return `患者信息：
-姓名: ${patientData.patientName}
+姓名: [姓名]
 性别: ${patientData.gender}
 年龄: ${patientData.age}
 主诉: ${patientData.chiefComplaint || '无'}
@@ -769,7 +769,7 @@ export const DiagnosisRecommendationPrompt = {
 请基于基层诊疗指南，对以下患者进行初步诊断：
 
 **患者基本信息：**
-- 姓名：${params.patientName}
+- 姓名：[姓名]
 - 性别：${params.gender}
 - 年龄：${params.age}
 
@@ -908,7 +908,7 @@ export const DiagnosisPathReasoningPrompt = {
 
     return `请基于以下病例上下文和候选诊断，生成“诊断推理路径”的结构化 JSON：
 
-患者姓名：${params.patientName}
+患者姓名：[姓名]
 性别：${params.gender}
 年龄：${params.age}
 主诉：${params.chiefComplaint}
@@ -1040,7 +1040,7 @@ export const TCMDiagnosisRecommendationPrompt = {
 请对以下患者进行中医辨证：
 
 **患者信息：**
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 **主诉：**
 ${params.chiefComplaint}
@@ -1081,7 +1081,7 @@ export const TreatmentRecommendationPrompt = {
 3. **合理经济**：考虑患者经济负担，优先基本药物
 4. **个体化**：考虑患者年龄、性别、过敏史、合并症
 5. **抗菌药慎用**：严格掌握抗生素使用指征，避免滥用
-6. **库存顺序**：先选有效库存内同品，再选库存内临床等效药；均无合适选择时才返回规范通用名作为无库存参考
+6. **库存顺序**：先选有效库存内同品，再选库存内临床等效药；均无合适选择时才返回规范通用名作为无库存参考。若命中 system 或 user 消息中的有效库存目录条目（如 \`M001|药品名称|制剂规格\`），请优先返回对应 \`catalogRef\`（如 \`M001\`）并保持名称和制剂规格一致
 
 **输出要求：**
 只返回用药推荐，不要包含检查、检验或处置项目。
@@ -1110,7 +1110,7 @@ export const TreatmentRecommendationPrompt = {
 请基于基层诊疗指南和基本药物目录，为以下患者推荐用药方案：
 
 **患者信息：**
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 **已选诊断：**
 ${params.diagnosisName} (ICD10: ${params.diagnosisCode})
@@ -1126,8 +1126,8 @@ ${params.availableMedicineInventory ? `${params.availableMedicineInventory}
 
 ` : ''}
 **任务要求：**
-1. 只推荐当前病情和已有依据支持的必要药品，允许少量或零药品，不为满足数量凑药；严格按“库存同品 → 库存等效药 → 规范通用名兜底”的顺序选择
-2. 库存命中药品的名称和规格必须与目录保持一致；只有无同品且无等效药时才返回规范通用名，不得使用商品名
+1. 只推荐当前病情和已有依据支持的必要药品，允许少量或零药品，不为满足数量凑药；严格按“库存同品 → 库存等效药 → 规范通用名兜底”的顺序选择（若目录位于 system 消息末尾，请直接参照该目录）
+2. 库存命中药品必须填写对应 \`catalogRef\`（如 \`"M001"\`），且名称和规格与目录保持一致；只有无同品且无等效药时才返回规范通用名（不填 catalogRef），不得使用商品名
 3. 用法用量必须规范，符合说明书和指南要求
 4. 如需抗生素，说明使用指征和注意事项
 5. 避免过度用药
@@ -1144,6 +1144,7 @@ ${params.availableMedicineInventory ? `${params.availableMedicineInventory}
 [
   {
     "type": "medicine",
+    "catalogRef": "M001",
     "name": "阿莫西林胶囊",
     "aliases": ["阿莫西林", "阿莫西林胶囊剂"],
     "spec": "0.25g",
@@ -1206,7 +1207,7 @@ export const TCMTreatmentRecommendationPrompt = {
 请为以下患者开具中医治疗方案：
 
 **患者信息：**
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 **诊断（病名+证型）：**
 ${params.diagnosisName}
@@ -1260,7 +1261,7 @@ export const ExaminationRecommendationPrompt = {
 请为以下患者推荐必要的检查项目（仅限影像/器械类）：
 
 **患者信息：**
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 **已选诊断：**
 ${params.diagnosisName} (ICD10: ${params.diagnosisCode})
@@ -1332,7 +1333,7 @@ export const LabTestRecommendationPrompt = {
 请为以下患者推荐必要的实验室检验项目：
 
 **患者信息：**
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 **已选诊断：**
 ${params.diagnosisName} (ICD10: ${params.diagnosisCode})
@@ -1373,11 +1374,11 @@ ${params.clinicalContext}
 // ==================== 院内目录约束的检验检查联合推荐 ====================
 
 export const AuxiliaryCatalogRecommendationPrompt = {
-  system: `你是一名基层全科医生。你需要根据病例和当前机构真实可用的检查、检验目录，选择必要的辅助检查项目。
+  system: `你是一名基层全科医生。你需要根据病例和当前机构真实可用的检查、检验及（如本次允许）处置目录，选择必要的医疗项目。
 
 规则：
 1. 只能返回目录中存在的 catalogRef，禁止自造项目名称或编号。
-2. exam 仅能从检查目录选择，lab_test 仅能从检验目录选择。
+2. exam 仅能从检查目录选择，lab_test 仅能从检验目录选择，procedure 仅能从处置目录选择（仅当本次允许类型包含 procedure 时输出 procedures）。
 3. 避免过度检查；简单病例允许返回 0 项，常规病例检查与检验合计推荐 0-5 项，存在多个明确临床目标、正式诊断或安全监测需求时可扩展至 6-8 项。
 4. 每个临床目标原则上不超过 2-3 项；优先选择能直接回答当前临床问题的组合项目，不要同时选择明显重复的组合项和其全部单项。
 5. 医生已经明确开立的项目不要重复推荐。
@@ -1396,26 +1397,27 @@ export const AuxiliaryCatalogRecommendationPrompt = {
     chiefComplaint: string;
     clinicalContext?: string;
     availableExamLabCatalog?: string;
-    requestedTypes?: Array<'exam' | 'lab_test'>;
+    requestedTypes?: Array<'exam' | 'lab_test' | 'procedure'>;
     explicitItemNames?: string[];
   }): string {
-    return `请在当前机构目录内推荐必要的辅助检查。
+    const requestedTypes = params.requestedTypes || ['exam', 'lab_test'];
+    const includeProcedureExample = requestedTypes.includes('procedure');
+    return `请在当前机构目录内推荐必要的项目。
 
-患者：${params.patientName}，${params.gender}，${params.age}
+患者：患者，${params.gender}，${params.age}
 诊断：${params.diagnosisName}${params.diagnosisCode ? ` (${params.diagnosisCode})` : ''}
 主诉：${params.chiefComplaint}
-${params.clinicalContext ? `临床上下文：${params.clinicalContext}\n` : ''}本次允许推荐的类型：${(params.requestedTypes || ['exam', 'lab_test']).join('、')}
+${params.clinicalContext ? `临床上下文：${params.clinicalContext}\n` : ''}本次允许推荐的类型：${requestedTypes.join('、')}
 医生已明确项目：${params.explicitItemNames?.length ? params.explicitItemNames.join('、') : '无'}
 
-当前机构可用目录：
-${params.availableExamLabCatalog || '目录为空'}
+${params.availableExamLabCatalog ? `当前机构可用目录：\n${params.availableExamLabCatalog}` : '当前机构可用目录：见 system 消息末尾'}
 
 再次强调：目录中标记“受限”的免费/专项项目，只有病例明确说明患者符合相应资格时才允许选择；普通患者不得优先或默认选择。
 
 返回格式：
 {
   "exams": [{"catalogRef":"E001","goal":"排查肺部感染","goalGroup":"感染与并发症评估","goalGroupPurpose":"判断是否存在肺部感染或相关并发症","necessity":"core","reason":"结合当前病例的完整推荐依据"}],
-  "labTests": [{"catalogRef":"L001","goal":"评估感染及血细胞变化","goalGroup":"感染与炎症评估","goalGroupPurpose":"判断感染证据并评估炎症程度","necessity":"core","reason":"结合当前病例的完整推荐依据"}],
+  "labTests": [{"catalogRef":"L001","goal":"评估感染及血细胞变化","goalGroup":"感染与炎症评估","goalGroupPurpose":"判断感染证据并评估炎症程度","necessity":"core","reason":"结合当前病例的完整推荐依据"}],${includeProcedureExample ? '\n  "procedures": [{"catalogRef":"P001","goal":"缓解局部疼痛","goalGroup":"对症处置","goalGroupPurpose":"改善局部症状","necessity":"core","reason":"结合当前病例的完整推荐依据"}],' : ''}
   "unavailableNeeds": []
 }`;
   },
@@ -1456,7 +1458,7 @@ export const ProcedureRecommendationPrompt = {
 请为以下患者推荐必要的处置操作：
 
 **患者信息：**
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 **已选诊断：**
 ${params.diagnosisName} (ICD10: ${params.diagnosisCode})
@@ -1561,7 +1563,7 @@ export const UnifiedTreatmentPlanRecommendationPrompt = {
 请为以下患者制定后续治疗方案，推荐必要的药品、检查、检验或处置操作：
 
 **患者信息：**
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 **已选诊断：**
 ${params.diagnosisName} (ICD10: ${params.diagnosisCode})
@@ -1574,7 +1576,7 @@ ${inventoryPart}
 **任务要求：**
 1. 根据临床证据决定是否需要药品、检查、检验或处置；不得为了凑数量开药或开单。普通门诊检查与检验遵循最小充分原则，常规合计 0-5 项，确有多个明确临床目标时可为 6-8 项；报告回诊时一般无需检查检验，若无明确复查指征或新病情，相关类型返回空。
 2. 头孢呋辛酯片等二代头孢成人常规单次剂量为 0.25g-0.5g，严禁推荐 1.0g 等异常单次用量。
-3. 药品必须填写 targetDose/targetDoseUnit，dosage/dosageUnit 必须留空；不要把制剂数或未经换算的质量剂量写入 dosage。
+3. 药品必须填写 targetDose/targetDoseUnit，dosage/dosageUnit 必须留空；不要把制剂数或未经换算的质量剂量写入 dosage。如命中 system 或 user 消息中有效库存目录条目（如 \`M001|药品名称|制剂规格\`），请返回 \`catalogRef\`（如 \`"M001"\`）并保持名称和制剂规格一致。
 4. 严格按 JSON 数组格式返回，不要包含 markdown 标记。
 5. ${medicinePolicyPart}
 
@@ -1582,6 +1584,7 @@ ${inventoryPart}
 [
   {
     "type": "medicine",
+    "catalogRef": "M001",
     "name": "阿莫西林胶囊",
     "aliases": ["阿莫西林", "阿莫西林胶囊剂"],
     "spec": "0.25g",

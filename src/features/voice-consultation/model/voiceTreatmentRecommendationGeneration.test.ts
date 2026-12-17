@@ -76,11 +76,23 @@ describe('generateVoiceTreatmentRecommendations', () => {
     basis: '当前症状', reason: '对症处理', missingEvidence: [],
   };
 
+  const availableByRef = {
+    M001: {
+      catalogRef: 'M001',
+      productName: '可推荐药片',
+      formulationSpec: '5mg',
+      rawSpec: '5mg*10片/盒',
+      items: [availableMedicine],
+    },
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(loadAvailableMedicineInventoryContext).mockResolvedValue({
       items: [availableMedicine],
-      promptContext: '【当前可用发药药房有效库存目录】\n- 可推荐药片｜5mg*10片/盒',
+      entries: [availableByRef.M001],
+      byRef: availableByRef,
+      promptContext: '【当前可用发药药房有效库存目录】\n- M001|可推荐药片|5mg',
       pharmacyCount: 1, staleStoreCount: 0,
     });
   });
@@ -105,8 +117,12 @@ describe('generateVoiceTreatmentRecommendations', () => {
     );
     const userPrompt = vi.mocked(chat).mock.calls[0][0][1].content;
     expect(userPrompt).toContain('【当前可用发药药房有效库存目录】');
-    expect(userPrompt).toContain('可推荐药片｜5mg*10片/盒');
-    expect(alignMedicineRecommendationsToInventory).toHaveBeenCalledWith(expect.any(Array), [availableMedicine]);
+    expect(userPrompt).toContain('M001|可推荐药片|5mg');
+    expect(alignMedicineRecommendationsToInventory).toHaveBeenCalledWith(
+      expect.any(Array),
+      [availableMedicine],
+      availableByRef,
+    );
     expect(results[0]).toMatchObject({ status: 'ready_with_items', medicationAssessment: { summary: '处方评估' } });
     expect(medicalDataService.fetchAvailableExamLabItems).not.toHaveBeenCalled();
   });
@@ -139,9 +155,20 @@ describe('generateVoiceTreatmentRecommendations', () => {
 
   it('still sends the complete inventory when local intent-name matching would have found no candidate', async () => {
     const otherMedicine = { ...availableMedicine, productId: 'other', productName: '其他药片' };
+    const otherByRef = {
+      M001: {
+        catalogRef: 'M001',
+        productName: '其他药片',
+        formulationSpec: '5mg',
+        rawSpec: '5mg*10片/盒',
+        items: [otherMedicine],
+      },
+    };
     vi.mocked(loadAvailableMedicineInventoryContext).mockResolvedValue({
       items: [otherMedicine],
-      promptContext: '【当前可用发药药房有效库存目录】\n- 其他药片｜5mg*10片/盒',
+      entries: [otherByRef.M001],
+      byRef: otherByRef,
+      promptContext: '【当前可用发药药房有效库存目录】\n- M001|其他药片|5mg',
       pharmacyCount: 1, staleStoreCount: 0,
     });
     vi.mocked(chat).mockResolvedValue(JSON.stringify({
@@ -150,9 +177,34 @@ describe('generateVoiceTreatmentRecommendations', () => {
     const results = await generateVoiceTreatmentRecommendations(currentInformationInput());
     expect(chatFast).not.toHaveBeenCalled();
     expect(chat).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(chat).mock.calls[0][0][1].content).toContain('其他药片｜5mg*10片/盒');
-    expect(alignMedicineRecommendationsToInventory).toHaveBeenCalledWith([], [otherMedicine]);
+    expect(vi.mocked(chat).mock.calls[0][0][1].content).toContain('M001|其他药片|5mg');
+    expect(alignMedicineRecommendationsToInventory).toHaveBeenCalledWith([], [otherMedicine], otherByRef);
     expect(results[0]).toMatchObject({ status: 'ready_empty', items: [] });
+  });
+
+  it('accepts catalogRef-only ordinary medicine items and resolves via inventory byRef', async () => {
+    vi.mocked(alignMedicineRecommendationsToInventory).mockReturnValueOnce([{
+      type: 'medicine',
+      catalogRef: 'M001',
+      name: '可推荐药片',
+      spec: '5mg*10片/盒',
+      reason: '对症处理',
+    }]);
+    vi.mocked(chat).mockResolvedValue(JSON.stringify([{ catalogRef: 'M001', reason: '对症处理' }]));
+
+    const results = await generateVoiceTreatmentRecommendations({
+      patientName: '患者', gender: '女', age: '40岁', diagnosisName: '急性支气管炎',
+      diagnosisCode: 'J20.900', chiefComplaint: '咳嗽', clinicalContext: '过敏史和查体',
+      requestedTypes: ['medicine'], explicitTreatments: [], pharmacies: [], consultationId: 'visit-1',
+      normalize: (item) => item as never,
+    });
+
+    expect(alignMedicineRecommendationsToInventory).toHaveBeenCalledWith(
+      [{ catalogRef: 'M001', reason: '对症处理' }],
+      [availableMedicine],
+      availableByRef,
+    );
+    expect(results[0]).toMatchObject({ status: 'ready_with_items', items: [expect.objectContaining({ name: '可推荐药片' })] });
   });
 
   it('does not load medicine inventory when the M1 plan only requests lab tests', async () => {

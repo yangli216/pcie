@@ -372,6 +372,8 @@ export type {
 
 export {
   alignMedicineRecommendationsToInventory,
+  buildMedicineInventoryCatalogEntries,
+  extractFormulationSpecForPrompt,
   findUnmatchedMedicineInventoryIntentNames,
   formatAvailableMedicineInventoryCandidatesPrompt,
   formatAvailableMedicineInventoryPrompt,
@@ -383,6 +385,7 @@ export {
 export type {
   AvailableMedicineInventoryCatalogItem,
   AvailableMedicineInventoryContext,
+  FoldedMedicineCatalogEntry,
   LoadAvailableMedicineInventoryOptions,
   MedicineInventoryCandidateIntent,
   MedicineRecommendationLike,

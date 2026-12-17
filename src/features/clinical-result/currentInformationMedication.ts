@@ -80,7 +80,7 @@ export function buildCurrentInformationMedicationHistory(
 
 function buildCurrentInformationMedicationPatientContext(params: Parameters<ClinicalResultTreatmentPromptAsset['buildUserPrompt']>[0]): string {
   return `【患者信息】
-${params.patientName}，${params.gender}，${params.age}
+患者，${params.gender}，${params.age}
 
 【已选正式诊断】
 ${params.diagnosisName}（ICD-10：${params.diagnosisCode || '未提供'}）
@@ -108,17 +108,17 @@ export function buildCurrentInformationMedicationPrompt(
     system: `你是基层临床处方建议助手。请基于当前病例和院内完整有效库存，一次完成用药评估与处方候选生成。
 
 ${buildCurrentInformationMedicationSafetyRules(symptomaticOnly)}
-只能选择 user 消息中“院内完整有效库存”里的药品，药品名称和规格必须与目录完全一致；不得添加目录外药品，不得自行猜测或替换临床等效药。
+只能选择院内完整有效库存目录（位于 system 消息末尾或 user 消息中）里的药品，必须返回目录中的 catalogRef（如 "M001"），且药品名称和规格必须与目录完全一致；不得添加目录外药品，不得自行猜测或替换临床等效药。
 逐药核对剂量安全性。剂量仍依赖缺失的体重、肾功能、肝功能或其他关键依据时，必须 eligibility=requires_evidence，且不得输出剂量等处方字段。
 summary 不得列举具体药名。所有 supported 药品必须逐项进入 medicines，不得只在 summary 中描述。
 只返回下述 JSON 对象，不输出 Markdown，不返回 JSON 数组：
-{"summary":"简洁评估结论或无药原因","disposition":"medication_options|urgent_referral","medicines":[{"type":"medicine","name":"库存目录中的完整药品名称","purpose":"symptomatic|etiologic","eligibility":"supported|requires_evidence","basis":"当前病例中的具体依据","missingEvidence":[],"reason":"推荐或暂缓原因","spec":"库存目录中的完整制剂规格","targetDose":"一次剂量数值","targetDoseUnit":"剂量单位","frequency":"标准频次","frequencyKey":"","usage":"用法","usageKey":"","days":"疗程天数"}]}
+{"summary":"简洁评估结论或无药原因","disposition":"medication_options|urgent_referral","medicines":[{"type":"medicine","catalogRef":"M001","name":"库存目录中的完整药品名称","purpose":"symptomatic|etiologic","eligibility":"supported|requires_evidence","basis":"当前病例中的具体依据","missingEvidence":[],"reason":"推荐或暂缓原因","spec":"库存目录中的完整制剂规格","targetDose":"一次剂量数值","targetDoseUnit":"剂量单位","frequency":"标准频次","frequencyKey":"","usage":"用法","usageKey":"","days":"疗程天数"}]}
 supported 必须有具体 basis、reason 且 missingEvidence 为空。dosage、dosageUnit、totalQty、totalUnit 留空，不设置选中状态。`,
     buildUserPrompt: (params) => `${buildCurrentInformationMedicationPatientContext(params)}
 
-${params.availableMedicineInventory || '【院内完整有效库存】\n- 当前未取得可用库存'}
+${params.availableMedicineInventory || '【院内完整有效库存】见 system 消息末尾目录'}
 
-本入口以 system 中的严格目录规则为准：仅可返回上述目录中真实存在的完整药品名称和规格，不得返回目录外通用名作为无库存参考。
+本入口以 system 中的严格目录规则为准：仅可返回上述目录中真实存在的 catalogRef（如 "M001"）及完整药品名称和规格，不得返回目录外通用名作为无库存参考。
 请仅从上述完整库存中选择适合当前病例的药品，并一次返回评估结论和结构化处方候选。`,
   };
 }
@@ -152,10 +152,11 @@ export function parseCurrentInformationMedicationResult(
 
   for (const raw of root.medicines) {
     const item = record(raw);
+    const catalogRef = text(item?.catalogRef || item?.ref);
     const name = text(item?.name);
     const purpose = text(item?.purpose);
     const eligibility = text(item?.eligibility);
-    if (!item || !name
+    if (!item || (!name && !catalogRef)
       || !['symptomatic', 'etiologic'].includes(purpose)
       || !['supported', 'requires_evidence'].includes(eligibility)) continue;
 
@@ -172,7 +173,7 @@ export function parseCurrentInformationMedicationResult(
       || !missingEvidenceIsValid || !reason || !basis
       || (symptomaticOnly && purpose !== 'symptomatic')) {
       result.deferred.push({
-        name,
+        name: name || catalogRef,
         reason: [reason, ...missing,
           !missingEvidenceIsValid ? '缺失证据字段格式不完整' : '',
           !basis ? '缺少当前病例用药依据' : '',
@@ -190,6 +191,7 @@ export function parseCurrentInformationMedicationResult(
       : [];
     result.recommendations.push({
       ...fields,
+      ...(catalogRef ? { catalogRef } : {}),
       type: 'medicine',
       name,
       aliases,

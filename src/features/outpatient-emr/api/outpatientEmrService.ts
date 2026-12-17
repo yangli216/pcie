@@ -1,5 +1,10 @@
 import { parseLLMJson } from '@features/clinical-result';
 import { chatFast, type ChatMessage } from '@/services/llm';
+import {
+  extractKnownPatientNameFromObject,
+  redactPatientNameInUnknown,
+  sanitizePatientObjectForAi,
+} from '@shared/lib/patientNameRedaction';
 import { OutpatientEmrError } from '../lib/outpatientEmrTemplate';
 import { normalizeOutpatientEmrModelValues } from '../lib/outpatientEmrWriteback';
 import type {
@@ -42,6 +47,7 @@ export function buildOutpatientEmrAnalysisMessages(input: {
 }): ChatMessage[] {
   validateOutpatientEmrRecordContext(input.request.recordContext);
 
+  const knownPatientName = extractKnownPatientNameFromObject(input.request.patient);
   const clinicalData = {
     visitId: input.request.visitId,
     template: {
@@ -63,8 +69,8 @@ export function buildOutpatientEmrAnalysisMessages(input: {
           : {}),
       })),
     },
-    patient: input.request.patient ?? null,
-    recordContext: input.request.recordContext,
+    patient: input.request.patient ? sanitizePatientObjectForAi(input.request.patient) : null,
+    recordContext: redactPatientNameInUnknown(input.request.recordContext, knownPatientName),
   };
 
   return [

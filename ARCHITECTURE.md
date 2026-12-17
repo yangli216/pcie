@@ -1,5 +1,11 @@
 # 架构文档 (ARCHITECTURE.md)
 
+## 推荐目录前缀缓存、药品折叠短码、诊断防错配与姓名脱敏（2026-12-16）
+
+1. **全链路出站患者姓名脱敏**：`shared/lib/patientNameRedaction.ts` 与 `services/llm.ts` 在所有发往 `/v1/ai/chat` 的文本、结构化病例与多入口 Prompt 中统一移除或替换患者真实姓名（`[姓名]` / `患者`），且仅当已知姓名 ≥ 2 字时替换自由文本以避免单字误伤临床词；本地 UI 展示、本地缓存与 PHIS 回写继续保留真实患者姓名。
+2. **静态目录前置与百炼隐式缓存**：`clinicalResultAiRequest.ts` 在构造治疗推荐（药品、检查检验、现有信息用药、独立诊疗方案）请求时，将确定性排序后的社区静态目录拼到 `system` 末尾，`user` 只保留脱敏后的动态病例上下文，使同社区医生共享上下文前缀缓存；`availableMedicineInventory.ts` 将药品按“名称 + 制剂规格”去包装折叠并赋予 `M001` 短码，客户端保留 `catalogRef` 优先、名称/规格对齐兜底；`institutionAuxiliaryCatalog.ts` 增加确定性排序并支持 `P001` 处置封闭目录（慢病 `S1` 保持不变）。
+3. **诊断防反向错配加固**：`diagnosisCatalogMatch.ts` 保持完整 ICD-10 唯一精确命中策略不变，新增病程复合态（`慢性…急性发作`）、单双侧（`单侧` vs `双侧`）、轻重分级（`轻/中/重度`、`1/2/3级`）、性质（`良/恶性`、`开放/闭合性`）及关键解剖大部位（呼吸道、消化道、脊柱节段、四肢大关节）互斥冲突校验。
+
 语音 bootstrap 新增 `ant-asr-realtime` 提供方，沿用签名实时 WebSocket 和整段录音补转。上游 session 协议及凭据由 PCIE Server 管理；桌面继续消费 text/final/error，采样为 16k 单声道 PCM。
 
 ## 慢病历史药品归类提示优化（2026-10-29）

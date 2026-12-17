@@ -24,6 +24,7 @@ import {
   assessTreatmentCatalogMatch,
   buildClinicalResultTreatmentRequestSpec,
   buildClinicalResultTreatmentRecommendationsFromRaw,
+  buildMedicineInventoryCatalogEntries,
   findUnmatchedMedicineInventoryIntentNames,
   formatAvailableMedicineInventoryCandidatesPrompt,
   loadAvailableMedicineInventoryContext,
@@ -313,7 +314,13 @@ export function useTreatmentPlanRecommendations(options: TreatmentPlanRecommenda
         ? rawResults.filter((item) => item?.type !== 'medicine')
         : rawResults;
       const alignedResults = ((task.key as string) === 'medication' || (task.key as string) === 'unified')
-        ? alignMedicineRecommendationsToInventory(policyFilteredResults, medicineCandidates)
+        ? alignMedicineRecommendationsToInventory(
+          policyFilteredResults,
+          medicineCandidates,
+          recordContext.value.isFollowUp
+            ? buildMedicineInventoryCatalogEntries(medicineCandidates).byRef
+            : inventoryContext?.byRef,
+        )
         : policyFilteredResults;
 
       for (const itemType of task.itemTypes) {

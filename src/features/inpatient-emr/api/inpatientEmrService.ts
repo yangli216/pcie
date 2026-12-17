@@ -1,4 +1,5 @@
 import { chatFast, chatStreamWithFallback } from '@/services/llm';
+import { redactPatientNameInMessages } from '@shared/lib/patientNameRedaction';
 import { getHisAdapter } from '@/services/his';
 import { regionalPost } from '@/services/regionalClient';
 import type {
@@ -1079,11 +1080,12 @@ export async function generateInpatientEmrPreviewStream(
 
   try {
     const prompt = buildInpatientEmrGeneratePrompt(template.fields, context);
+    const messages = redactPatientNameInMessages([
+      { role: 'system' as const, content: '你是严谨的住院病历辅助书写助手，只输出 JSON。' },
+      { role: 'user' as const, content: `${INPATIENT_EMR_TEMPLATE_PARSE_PROMPT}\n\n${prompt}` },
+    ], context.registration?.name);
     await chatStreamWithFallback(
-      [
-        { role: 'system', content: '你是严谨的住院病历辅助书写助手，只输出 JSON。' },
-        { role: 'user', content: `${INPATIENT_EMR_TEMPLATE_PARSE_PROMPT}\n\n${prompt}` },
-      ],
+      messages,
       (chunk) => {
         accumulatedResponse += chunk;
         if (!hasFirstToken && chunk) {
