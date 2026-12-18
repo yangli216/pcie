@@ -1,22 +1,21 @@
 import {
+  getChronicRefillConditionOptions,
   isReportFollowUpIntent,
-  type getChronicRefillConditionOptions,
+  scopeChronicRefillCandidate,
+  type ChronicRefillCandidate,
 } from '@features/reception-risk/lib/chronicRefillAssessment';
 
 export type VoiceChronicRefillRouteDecision =
   | {
       type: 'continue-ordinary-voice';
       reason: 'no-candidate' | 'no-medication-cue' | 'report-follow-up' | 'clinical-change'
-        | 'not-refill-purpose' | 'uncertain' | 'invalid-classification' | 'classification-unavailable';
+        | 'not-refill-purpose' | 'uncertain' | 'unmatched-candidate'
+        | 'invalid-classification' | 'classification-unavailable';
     }
   | {
       type: 'confirm-chronic-refill';
-      reason: 'explicit-scope' | 'single-candidate';
+      reason: 'explicit-scope';
       conditionIds: string[];
-    }
-  | {
-      type: 'select-chronic-refill-scope';
-      reason: 'multiple-candidates-without-explicit-scope';
     };
 
 // 只用于跳过与用药无关的文本，不能判定续方。
@@ -95,10 +94,75 @@ export function screenVoiceChronicRefill(
 }
 
 type OrdinaryVoiceDecision = Extract<VoiceChronicRefillRouteDecision, { type: 'continue-ordinary-voice' }>;
-export type VoiceRefillCondition = Pick<
-  ReturnType<typeof getChronicRefillConditionOptions>[number],
-  'id' | 'diagnosis' | 'diagnosisGroup'
->;
+export interface VoiceRefillCondition {
+  id: string;
+  diagnosis: string;
+  diagnosisGroup: string;
+  /** 仅包含来自单慢病就诊且跨候选唯一归属的历史处方药名线索。 */
+  medications?: string[];
+}
+
+function normalizeMedicationClueKey(value: string): string {
+  return value
+    .replace(/^[\s☆★*·•]+/u, '')
+    .replace(/[（(][^）)]*[）)]/gu, '')
+    .replace(/\d+(?:\.\d+)?\s*(?:μg|ug|mg|g|ml|片|粒|支|盒|瓶|袋)/giu, '')
+    .replace(/[\s,，、;；:：\-_/]/gu, '')
+    .toLowerCase();
+}
+
+/**
+ * 为语音续方意图判定构建候选列表：
+ * - 历史检索失败时不提供候选；
+ * - 具体药名线索仅取单慢病就诊直接归属的历史处方，同诊多病就诊药品不自动归属；
+ * - 同一药名若出现在多个不同慢病候选中，视为歧义药名并剔除，只保留唯一归属线索。
+ */
+export function buildVoiceRefillConditions(
+  candidate: ChronicRefillCandidate | null | undefined,
+): VoiceRefillCondition[] {
+  if (!candidate || candidate.historyRetrievalStatus === 'failed') return [];
+  const options = getChronicRefillConditionOptions(candidate);
+  if (options.length === 0) return [];
+
+  const rawMedicationsByCondition = options.map((option) => {
+    let rawMedications: string[] = [];
+    if (candidate.chronicVisits.length > 0) {
+      rawMedications = scopeChronicRefillCandidate(candidate, [option.id])?.medications ?? [];
+    } else if (
+      options.length === 1
+      && option.medicationEvidenceScope !== 'shared'
+      && option.medicationEvidenceScope !== 'none'
+    ) {
+      rawMedications = candidate.medications ?? [];
+    }
+    const deduped = new Map<string, string>();
+    rawMedications.forEach((name) => {
+      const trimmed = name?.trim();
+      const key = trimmed ? normalizeMedicationClueKey(trimmed) : '';
+      if (key && !deduped.has(key)) deduped.set(key, trimmed);
+    });
+    return { option, deduped };
+  });
+
+  const ownerCountByMedicationKey = new Map<string, number>();
+  rawMedicationsByCondition.forEach(({ deduped }) => {
+    deduped.forEach((_name, key) => {
+      ownerCountByMedicationKey.set(key, (ownerCountByMedicationKey.get(key) ?? 0) + 1);
+    });
+  });
+
+  return rawMedicationsByCondition.map(({ option, deduped }) => {
+    const uniqueMedications = Array.from(deduped.entries())
+      .filter(([key]) => ownerCountByMedicationKey.get(key) === 1)
+      .map(([, name]) => name);
+    return {
+      id: option.id,
+      diagnosis: option.diagnosis,
+      diagnosisGroup: option.diagnosisGroup,
+      ...(uniqueMedications.length > 0 ? { medications: uniqueMedications } : {}),
+    };
+  });
+}
 
 export function resolveVoiceChronicRefillRoute(
   response: string | null,
@@ -135,8 +199,5 @@ export function resolveVoiceChronicRefillRoute(
   if (conditionIds.length > 0) {
     return { type: 'confirm-chronic-refill', reason: 'explicit-scope', conditionIds: [...new Set<string>(conditionIds)] };
   }
-  if (conditions.length === 1) {
-    return { type: 'confirm-chronic-refill', reason: 'single-candidate', conditionIds: [conditions[0].id] };
-  }
-  return { type: 'select-chronic-refill-scope', reason: 'multiple-candidates-without-explicit-scope' };
+  return { type: 'continue-ordinary-voice', reason: 'unmatched-candidate' };
 }

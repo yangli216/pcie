@@ -727,10 +727,6 @@ const eventListeners = useEventListeners({
     new Blob([], { type: 'audio/wav' }),
     transcript,
   ),
-  requestChronicRefillScopeSelection: async () => {
-    chronicRefillScopeSelecting.value = true;
-    await openReceptionCapsule(getCurrentReceptionWindowSize());
-  },
   exiting,
   resizeTimeoutRef,
 });

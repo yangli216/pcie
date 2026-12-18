@@ -282,7 +282,6 @@ describe('useOutpatientScenarioRouter', () => {
       },
     });
     const generateChronicRefillRecord = vi.fn();
-    const requestChronicRefillScopeSelection = vi.fn(async () => undefined);
     const resetVoiceSessionState = vi.fn();
     const router = useOutpatientScenarioRouter({
       currentPatient,
@@ -299,21 +298,123 @@ describe('useOutpatientScenarioRouter', () => {
       openOutpatientFollowUp: vi.fn(),
       openReportInterpretation: vi.fn(),
       startVoiceInteraction: vi.fn(),
-      requestChronicRefillScopeSelection,
       showToast: vi.fn(),
       trackError: vi.fn(),
     });
 
-    return { currentPatient, session, router, requestChronicRefillScopeSelection, resetVoiceSessionState, generateChronicRefillRecord };
+    return { currentPatient, session, router, resetVoiceSessionState, generateChronicRefillRecord };
   }
 
-  it('opens the scope selector only after confirming a generic chronic refill', async () => {
-    const { router, requestChronicRefillScopeSelection, resetVoiceSessionState, generateChronicRefillRecord } = setupVoiceScopeRouter();
+  it('continues ordinary voice for generic refills without matched candidates for both multi- and single-candidate sessions', async () => {
+    const { session, router, resetVoiceSessionState, generateChronicRefillRecord } = setupVoiceScopeRouter();
     classify.mockResolvedValueOnce('{"intent":"chronic","conditionIds":[]}');
-    await expect(router.routeVoiceTranscript('今天来续方，平时那几个慢病的药', currentRound)).resolves.toBe('handled');
-    expect(requestChronicRefillScopeSelection).toHaveBeenCalledOnce();
-    expect(resetVoiceSessionState).toHaveBeenCalledOnce();
+    await expect(router.routeVoiceTranscript('今天来续方，平时那几个慢病的药', currentRound)).resolves.toBe('continue');
+    expect(resetVoiceSessionState).not.toHaveBeenCalled();
     expect(generateChronicRefillRecord).not.toHaveBeenCalled();
+
+    session.replaceOpportunity('chronic-refill', {
+      type: 'chronic-refill',
+      candidate: {
+        diagnosis: '原发性高血压',
+        diagnoses: ['原发性高血压'],
+        diagnosisGroups: ['高血压'],
+        medications: ['苯磺酸氨氯地平片'],
+        chronicVisitCount: 1,
+        chronicVisits: [],
+        diagnosisEvidenceText: '历史慢病诊断',
+        medicationEvidenceText: '历史用药记录：苯磺酸氨氯地平片',
+        evidenceText: '历史慢病候选',
+        conditions: [
+          {
+            id: '高血压',
+            diagnosis: '原发性高血压',
+            diagnosisGroup: '高血压',
+            hasMedicationEvidence: true,
+            medicationEvidenceScope: 'direct',
+          },
+        ],
+      },
+    });
+    classify.mockResolvedValueOnce('{"intent":"chronic","conditionIds":[]}');
+    await expect(router.routeVoiceTranscript('平时吃的药续一下', currentRound)).resolves.toBe('continue');
+    expect(resetVoiceSessionState).not.toHaveBeenCalled();
+    expect(generateChronicRefillRecord).not.toHaveBeenCalled();
+  });
+
+  it('continues ordinary voice without calling classifier when history is not ready or retrieval failed', async () => {
+    const { session, router, generateChronicRefillRecord } = setupVoiceScopeRouter();
+    session.replaceOpportunity('chronic-refill', null);
+    await expect(router.routeVoiceTranscript('慢阻肺的药续一下', currentRound)).resolves.toBe('continue');
+    expect(classify).not.toHaveBeenCalled();
+    expect(generateChronicRefillRecord).not.toHaveBeenCalled();
+
+    session.replaceOpportunity('chronic-refill', {
+      type: 'chronic-refill',
+      candidate: {
+        diagnosis: '原发性高血压',
+        diagnoses: ['原发性高血压'],
+        diagnosisGroups: ['高血压'],
+        medications: ['苯磺酸氨氯地平片'],
+        chronicVisitCount: 1,
+        chronicVisits: [],
+        historyRetrievalStatus: 'failed',
+        diagnosisEvidenceText: '',
+        medicationEvidenceText: '',
+        evidenceText: '',
+      },
+    });
+    await expect(router.routeVoiceTranscript('高血压药续一下', currentRound)).resolves.toBe('continue');
+    expect(classify).not.toHaveBeenCalled();
+    expect(generateChronicRefillRecord).not.toHaveBeenCalled();
+  });
+
+  it('passes only reliably attributed unique medications to the classifier and excludes shared multi-condition prescriptions', async () => {
+    const { session, router, generateChronicRefillRecord } = setupVoiceScopeRouter();
+    session.replaceOpportunity('chronic-refill', {
+      type: 'chronic-refill',
+      candidate: {
+        diagnosis: '原发性高血压',
+        diagnoses: ['原发性高血压', '2型糖尿病'],
+        diagnosisGroups: ['高血压', '糖尿病'],
+        medications: ['苯磺酸氨氯地平片', '厄贝沙坦片', '二甲双胍片', '阿司匹林肠溶片'],
+        chronicVisitCount: 3,
+        chronicVisits: [
+          {
+            visitId: 'v-shared',
+            visitTime: 300,
+            diagnoses: ['原发性高血压', '2型糖尿病'],
+            medications: ['厄贝沙坦片', '二甲双胍片'],
+          },
+          {
+            visitId: 'v-bp',
+            visitTime: 200,
+            diagnoses: ['原发性高血压'],
+            medications: ['苯磺酸氨氯地平片', '阿司匹林肠溶片'],
+          },
+          {
+            visitId: 'v-dm',
+            visitTime: 100,
+            diagnoses: ['2型糖尿病'],
+            medications: ['阿司匹林肠溶片'],
+          },
+        ],
+        diagnosisEvidenceText: '历史慢病诊断',
+        medicationEvidenceText: '历史用药记录',
+        evidenceText: '历史慢病候选',
+        conditions: [
+          { id: '高血压', diagnosis: '原发性高血压', diagnosisGroup: '高血压', hasMedicationEvidence: true, medicationEvidenceScope: 'direct' },
+          { id: '糖尿病', diagnosis: '2型糖尿病', diagnosisGroup: '糖尿病', hasMedicationEvidence: true, medicationEvidenceScope: 'direct' },
+        ],
+      },
+    });
+    classify.mockResolvedValueOnce('{"intent":"chronic","conditionIds":["高血压"]}');
+
+    await expect(router.routeVoiceTranscript('氨氯地平吃完了再开点', currentRound)).resolves.toBe('handled');
+    expect(classify).toHaveBeenCalledExactlyOnceWith('氨氯地平吃完了再开点', [
+      { id: '高血压', diagnosis: '原发性高血压', diagnosisGroup: '高血压', medications: ['苯磺酸氨氯地平片'] },
+      { id: '糖尿病', diagnosis: '2型糖尿病', diagnosisGroup: '糖尿病' },
+    ]);
+    expect(generateChronicRefillRecord).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -322,11 +423,10 @@ describe('useOutpatientScenarioRouter', () => {
     ['今天来院配药', '{"intent":"uncertain","conditionIds":[]}'],
     ['以前那个，再拿点', null],
   ])('continues ordinary voice for %s', async (transcript, response) => {
-    const { router, requestChronicRefillScopeSelection, resetVoiceSessionState, generateChronicRefillRecord } = setupVoiceScopeRouter();
+    const { router, resetVoiceSessionState, generateChronicRefillRecord } = setupVoiceScopeRouter();
     classify.mockResolvedValueOnce(response);
     await expect(router.routeVoiceTranscript(transcript, currentRound)).resolves.toBe('continue');
     expect(classify).toHaveBeenCalledExactlyOnceWith(transcript, expect.any(Array));
-    expect(requestChronicRefillScopeSelection).not.toHaveBeenCalled();
     expect(resetVoiceSessionState).not.toHaveBeenCalled();
     expect(generateChronicRefillRecord).not.toHaveBeenCalled();
   });
@@ -334,11 +434,11 @@ describe('useOutpatientScenarioRouter', () => {
   it.each(['patient', 'visit', 'opportunity', 'round', 'new request'] as const)(
     'ignores a late classifier response after changing the %s',
     async (changed) => {
-      const { currentPatient, session, router, requestChronicRefillScopeSelection, generateChronicRefillRecord } = setupVoiceScopeRouter();
+      const { currentPatient, session, router, generateChronicRefillRecord } = setupVoiceScopeRouter();
       let resolve!: (value: string) => void;
       classify.mockImplementationOnce(() => new Promise<string>((done) => { resolve = done; }));
       let activeRound = true;
-      const result = router.routeVoiceTranscript('慢病的药续一下', () => activeRound);
+      const result = router.routeVoiceTranscript('高血压的药续一下', () => activeRound);
       if (changed === 'patient' || changed === 'visit') {
         currentPatient.value = buildPatientContext({
           payload: {
@@ -353,9 +453,8 @@ describe('useOutpatientScenarioRouter', () => {
       } else {
         await expect(router.routeVoiceTranscript('体检', currentRound)).resolves.toBe('continue');
       }
-      resolve('{"intent":"chronic","conditionIds":[]}');
+      resolve('{"intent":"chronic","conditionIds":["高血压"]}');
       await expect(result).resolves.toBe('stale');
-      expect(requestChronicRefillScopeSelection).not.toHaveBeenCalled();
       expect(generateChronicRefillRecord).not.toHaveBeenCalled();
     },
   );

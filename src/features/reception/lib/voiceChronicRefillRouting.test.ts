@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { resolveVoiceChronicRefillRoute, screenVoiceChronicRefill } from './voiceChronicRefillRouting';
+import { assessChronicRefillCandidate } from '@features/reception-risk/lib/chronicRefillAssessment';
+import {
+  buildVoiceRefillConditions,
+  resolveVoiceChronicRefillRoute,
+  screenVoiceChronicRefill,
+} from './voiceChronicRefillRouting';
 
 const conditions = [
   { id: 'copd', diagnosis: '慢性阻塞性肺疾病II级', diagnosisGroup: '慢性阻塞性肺疾病' },
@@ -35,6 +40,85 @@ describe('screenVoiceChronicRefill', () => {
   });
 });
 
+describe('buildVoiceRefillConditions', () => {
+  it('keeps only single-condition direct medications that uniquely belong to one candidate', () => {
+    const candidate = assessChronicRefillCandidate({
+      patientId: 'patient-1',
+      retrievalStatus: 'complete',
+      visits: [
+        {
+          visitId: 'visit-shared',
+          visitTime: 300,
+          diagnoses: ['原发性高血压', '2型糖尿病'],
+          medications: ['厄贝沙坦片', '二甲双胍片'],
+        },
+        {
+          visitId: 'visit-bp-only',
+          visitTime: 200,
+          diagnoses: ['原发性高血压'],
+          medications: ['苯磺酸氨氯地平片 5mg', '阿司匹林肠溶片 100mg'],
+        },
+        {
+          visitId: 'visit-dm-only',
+          visitTime: 100,
+          diagnoses: ['2型糖尿病'],
+          medications: ['格列齐特缓释片', '阿司匹林肠溶片(50mg)'],
+        },
+      ],
+    });
+
+    expect(buildVoiceRefillConditions(candidate)).toEqual([
+      {
+        id: '高血压',
+        diagnosis: '原发性高血压',
+        diagnosisGroup: '高血压',
+        medications: ['苯磺酸氨氯地平片 5mg'],
+      },
+      {
+        id: '糖尿病',
+        diagnosis: '2型糖尿病',
+        diagnosisGroup: '糖尿病',
+        medications: ['格列齐特缓释片'],
+      },
+    ]);
+  });
+
+  it('omits medications for multi-condition same-visit prescriptions without attribution', () => {
+    const candidate = assessChronicRefillCandidate({
+      patientId: 'patient-1',
+      retrievalStatus: 'complete',
+      visits: [
+        {
+          visitId: 'visit-shared',
+          visitTime: 300,
+          diagnoses: ['慢性阻塞性肺疾病II级', '骨质疏松'],
+          medications: ['噻托溴铵粉吸入剂', '碳酸钙D3片'],
+        },
+      ],
+    });
+
+    expect(buildVoiceRefillConditions(candidate)).toEqual([
+      { id: '慢性阻塞性肺疾病', diagnosis: '慢性阻塞性肺疾病II级', diagnosisGroup: '慢性阻塞性肺疾病' },
+      { id: '骨质疏松', diagnosis: '骨质疏松', diagnosisGroup: '骨质疏松' },
+    ]);
+  });
+
+  it('returns empty conditions when history retrieval failed', () => {
+    expect(buildVoiceRefillConditions({
+      diagnosis: '原发性高血压',
+      diagnoses: ['原发性高血压'],
+      diagnosisGroups: ['高血压'],
+      medications: ['苯磺酸氨氯地平片'],
+      chronicVisitCount: 1,
+      chronicVisits: [],
+      historyRetrievalStatus: 'failed',
+      diagnosisEvidenceText: '',
+      medicationEvidenceText: '',
+      evidenceText: '',
+    })).toEqual([]);
+  });
+});
+
 describe('resolveVoiceChronicRefillRoute', () => {
   it('uses only the matched conditions and deduplicates the returned IDs', () => {
     expect(resolveVoiceChronicRefillRoute('{"intent":"chronic","conditionIds":["bp","bp"]}', conditions)).toEqual({
@@ -42,13 +126,13 @@ describe('resolveVoiceChronicRefillRoute', () => {
     });
   });
 
-  it('uses the existing scope picker for explicit generic refills with multiple candidates', () => {
+  it('continues ordinary voice for generic refills without matched candidates for both single and multiple candidates', () => {
     const response = '{"intent":"chronic","conditionIds":[]}';
-    expect(resolveVoiceChronicRefillRoute(response, conditions)).toMatchObject({
-      type: 'select-chronic-refill-scope',
+    expect(resolveVoiceChronicRefillRoute(response, conditions)).toEqual({
+      type: 'continue-ordinary-voice', reason: 'unmatched-candidate',
     });
     expect(resolveVoiceChronicRefillRoute(response, conditions.slice(0, 1))).toEqual({
-      type: 'confirm-chronic-refill', reason: 'single-candidate', conditionIds: ['copd'],
+      type: 'continue-ordinary-voice', reason: 'unmatched-candidate',
     });
     expect(resolveVoiceChronicRefillRoute(response, [])).toMatchObject({ type: 'continue-ordinary-voice' });
   });

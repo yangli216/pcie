@@ -5,7 +5,19 @@ import { classifyVoiceChronicRefillIntent } from './voiceChronicRefillIntent';
 vi.mock('@services/llm', () => ({ chatFast: vi.fn() }));
 const chat = vi.mocked(chatFast);
 const conditions = [
-  { id: 'bp', diagnosis: '原发性高血压', diagnosisGroup: '高血压', internalField: '不发送' },
+  {
+    id: 'bp',
+    diagnosis: '原发性高血压',
+    diagnosisGroup: '高血压',
+    medications: ['苯磺酸氨氯地平片'],
+    internalField: '不发送',
+  },
+  {
+    id: 'copd',
+    diagnosis: '慢性阻塞性肺疾病II级',
+    diagnosisGroup: '慢性阻塞性肺疾病',
+    medications: [],
+  },
 ];
 
 afterEach(() => {
@@ -23,7 +35,10 @@ describe('classifyVoiceChronicRefillIntent', () => {
     const [messages, , retry, , config] = chat.mock.calls[0];
     expect(JSON.parse(messages[1].content)).toEqual({
       transcript,
-      conditions: [{ id: 'bp', diagnosis: '原发性高血压', diagnosisGroup: '高血压' }],
+      conditions: [
+        { id: 'bp', diagnosis: '原发性高血压', diagnosisGroup: '高血压', medications: ['苯磺酸氨氯地平片'] },
+        { id: 'copd', diagnosis: '慢性阻塞性肺疾病II级', diagnosisGroup: '慢性阻塞性肺疾病' },
+      ],
     });
     expect(retry?.maxRetries).toBe(0);
     expect(config?.temperature).toBe(0);
