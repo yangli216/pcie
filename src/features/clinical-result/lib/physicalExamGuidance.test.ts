@@ -56,6 +56,14 @@ describe('case-related physical examination', () => {
     for (const negative of ['神清', '呼吸音清', '未闻及干湿性啰音', '心律齐', '无压痛', '无水肿']) expect(output).not.toContain(negative);
   });
 
+  it('deduplicates heart rate typo against the baseline heart rhythm item', () => {
+    const extension = suggestion('心界不大，心率齐，各瓣膜听诊区未闻及病理性杂音。');
+    const output = completePhysicalExamSuggestions(record({ chiefComplaint: '高血压复诊' }), ['原发性高血压'], [extension]);
+    expect(output.map((item) => item.negativeRecordText)).not.toContain('心律齐');
+    expect(output.map((item) => item.negativeRecordText)).not.toContain('未闻及心脏病理性杂音');
+    expect(output.map((item) => item.negativeRecordText)).toContain('心界不大，心率齐，各瓣膜听诊区未闻及病理性杂音。');
+  });
+
   it('deduplicates synonyms and keeps important extensions with AI priority', () => {
     const output = completePhysicalExamSuggestions(record({ chiefComplaint: '腹痛', physicalExam: '意识清楚。腹部柔软。' }), [], [suggestion('无反跳痛')]);
     const text = output.map((item) => item.negativeRecordText).join('');

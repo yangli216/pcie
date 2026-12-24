@@ -16,7 +16,7 @@ export const PHYSICAL_EXAM_ITEMS: readonly ExamItem[] = [
   { key: 'respiratory-movement', modules: ['respiratory'], text: '呼吸运动双侧对称', topic: /呼吸运动|呼吸.{0,5}(?:困难|费力)|三凹征/u },
   { key: 'breath-sounds', modules: ['respiratory', 'cardiac'], text: '双肺呼吸音清', topic: /呼吸音/u },
   { key: 'rales', modules: ['respiratory', 'cardiac'], text: '未闻及干湿性啰音', topic: /啰音|罗音|哮鸣音/u },
-  { key: 'rhythm', modules: ['cardiac'], text: '心律齐', topic: /心律|心率不齐|房颤/u },
+  { key: 'rhythm', modules: ['cardiac'], text: '心律齐', topic: /心律|心率(?:齐|不齐|规则|不规则|规整|不整)|房颤/u },
   { key: 'murmur', modules: ['cardiac'], text: '未闻及心脏病理性杂音', topic: /杂音/u },
   { key: 'abdomen-shape', modules: ['abdominal'], text: '腹平软', topic: /腹.{0,4}(?:平|软|硬|隆起|膨隆)|肌紧张|板状腹/u },
   { key: 'tenderness', modules: ['abdominal'], text: '腹部无压痛', topic: /压痛/u },
