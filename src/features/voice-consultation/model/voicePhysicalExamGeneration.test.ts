@@ -40,8 +40,8 @@ describe('voice physical examination same-stream integration', () => {
     expect(chatStream).toHaveBeenCalledTimes(1);
     expect(chat).not.toHaveBeenCalled();
     expect(result?.factSuggestions?.some((item) => item.negativeRecordText === '扁桃体无肿大')).toBe(true);
-    expect(result?.factSuggestions?.some((item) => item.negativeRecordText === '双肺呼吸音粗')).toBe(!physicalExam);
-    expect(result?.outpatientRecord?.physicalExam).not.toContain('双肺呼吸音粗');
+    expect(result?.factSuggestions?.some((item) => item.negativeRecordText === '双肺呼吸音清')).toBe(!physicalExam);
+    expect(result?.outpatientRecord?.physicalExam).not.toContain('双肺呼吸音清');
     if (physicalExam) expect(result?.outpatientRecord?.physicalExam).toContain(physicalExam);
   });
 });

@@ -89,7 +89,7 @@ describe('useClinicalRecordFactConfirmation', () => {
       expect.objectContaining({ field: 'physicalExam', status: 'pending' }),
     ]));
     expect(record.physicalExam).toContain('双肺未闻及湿啰音。');
-    expect(record.physicalExam).toContain('双肺呼吸音粗');
+    expect(record.physicalExam).toContain('双肺呼吸音清');
   });
 
   it('keeps general and critical priorities for visual distinction only', async () => {
@@ -140,11 +140,11 @@ describe('useClinicalRecordFactConfirmation', () => {
     const { controller, record } = createController(async () => '{"items":[]}');
     await controller.generateSuggestions();
     const initial = controller.suggestions.value.map((item) => ({ ...item }));
-    const lungs = initial.find((item) => item.negativeRecordText === '双肺呼吸音粗')!;
-    record.physicalExam = record.physicalExam.replace('双肺呼吸音粗。', '');
+    const lungs = initial.find((item) => item.negativeRecordText === '双肺呼吸音清')!;
+    record.physicalExam = record.physicalExam.replace('双肺呼吸音清。', '');
     controller.dismissSuggestion(lungs.id);
     controller.restoreSuggestions(initial);
-    expect(record.physicalExam).not.toContain('双肺呼吸音粗');
+    expect(record.physicalExam).not.toContain('双肺呼吸音清');
     expect(controller.suggestions.value.find((item) => item.id === lungs.id)?.status).toBe('dismissed');
   });
 
@@ -153,14 +153,14 @@ describe('useClinicalRecordFactConfirmation', () => {
     const { controller, record } = createController(async () => '{"items":[]}', '患者胸闷1天。', () => modified);
     await controller.generateSuggestions();
     const initial = controller.suggestions.value.map((item) => ({ ...item }));
-    record.physicalExam = record.physicalExam.replace('双肺呼吸音粗。', '');
+    record.physicalExam = record.physicalExam.replace('双肺呼吸音清。', '');
     modified = true;
     controller.restoreSuggestions(initial);
-    expect(record.physicalExam).not.toContain('双肺呼吸音粗');
+    expect(record.physicalExam).not.toContain('双肺呼吸音清');
     expect(controller.getFieldSuggestions('physicalExam').some((item) => item.negativeRecordText === '心律齐')).toBe(true);
     const cached = controller.suggestions.value.map((item) => ({ ...item }));
     controller.reset(); controller.restoreSuggestions(cached);
-    expect(record.physicalExam).not.toContain('双肺呼吸音粗');
+    expect(record.physicalExam).not.toContain('双肺呼吸音清');
     expect(controller.getFieldSuggestions('physicalExam').some((item) => item.negativeRecordText === '心律齐')).toBe(true);
   });
 

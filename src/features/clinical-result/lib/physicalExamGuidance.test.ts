@@ -16,7 +16,7 @@ describe('case-related physical examination', () => {
   it('omits normal general findings from the baseline and model extensions', () => {
     const normalFindings = ['神清', '神志清', '意识清楚', '意识{清醒}', '精神佳', '精神可', '精神状态良好', '{无病容}'];
     const output = completePhysicalExamSuggestions(record({ chiefComplaint: '咳嗽' }), [], normalFindings.map(suggestion));
-    expect(output.map((item) => item.negativeRecordText)).toContain('双肺呼吸音粗');
+    expect(output.map((item) => item.negativeRecordText)).toContain('双肺呼吸音清');
     for (const text of normalFindings) {
       expect(canAppendPhysicalExamCandidate(text, '')).toBe(false);
       expect(output.map((item) => item.negativeRecordText)).not.toContain(text);
@@ -25,10 +25,10 @@ describe('case-related physical examination', () => {
   });
 
   it.each([
-    ['咳嗽发热', '双肺呼吸音粗', '腹部无压痛'],
+    ['咳嗽发热', '双肺呼吸音清', '腹部无压痛'],
     ['高血压复诊', '心律齐', '双足背动脉搏动可触及'],
     ['糖尿病复诊', '双足背动脉搏动可触及', '扁桃体无肿大'],
-    ['腹痛', '腹部无压痛', '双肺呼吸音粗'],
+    ['腹痛', '腹部无压痛', '双肺呼吸音清'],
     ['头晕', '四肢肌力正常', '腹部无压痛'],
   ])('selects related modules for %s', (complaint, included, excluded) => {
     const output = completePhysicalExamSuggestions(record({ chiefComplaint: complaint }), [], []);
@@ -76,25 +76,25 @@ describe('case-related physical examination', () => {
     expect(output.reduce(mergeClinicalRecordSuggestionIntoText, physicalExam).startsWith(physicalExam)).toBe(true);
   });
 
-  it('uses the agreed template when the model returns a generic normal draft', () => {
-    const output = completePhysicalExamSuggestions(record({ chiefComplaint: '咳嗽' }), [], [suggestion('双肺呼吸音清')]);
+  it('uses the agreed template when the model returns a generic coarse draft', () => {
+    const output = completePhysicalExamSuggestions(record({ chiefComplaint: '咳嗽' }), [], [suggestion('双肺呼吸音粗')]);
     expect(output.filter((item) => item.negativeRecordText.includes('呼吸音'))).toEqual([
-      expect.objectContaining({ negativeRecordText: '双肺呼吸音粗', status: 'pending' }),
+      expect.objectContaining({ negativeRecordText: '双肺呼吸音清', status: 'pending' }),
     ]);
   });
 
   it('does not discard the physical examination after eight history suggestions', () => {
     const histories = Array.from({ length: 8 }, (_, i) => ({ ...suggestion(`否认病史${i}`), field: 'pastMedicalHistory' as const }));
-    const result = normalizeClinicalRecordFactSuggestions({ items: [...histories, suggestion('双肺呼吸音粗')] });
+    const result = normalizeClinicalRecordFactSuggestions({ items: [...histories, suggestion('双肺呼吸音清')] });
     expect(result).toHaveLength(9);
     expect(result[8].field).toBe('physicalExam');
   });
 
   it('keeps editable AI text in the record but excludes it from inference evidence', () => {
     const explicit = 'T:{38}℃。右下腹压痛。';
-    const draft = suggestion('双肺呼吸音粗');
+    const draft = suggestion('双肺呼吸音清');
     const text = mergeClinicalRecordSuggestionIntoText(explicit, draft);
-    expect(text).toContain('双肺呼吸音粗');
+    expect(text).toContain('双肺呼吸音清');
     expect(stripUnverifiedPhysicalExam(text, [draft])).toBe(explicit);
     expect(mergeClinicalRecordSuggestionIntoText(text, draft)).toBe(text);
     expect(stripUnverifiedPhysicalExam(text, [{ ...draft, status: 'dismissed' }])).toBe(text);

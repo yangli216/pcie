@@ -14,7 +14,7 @@ export const PHYSICAL_EXAM_ITEMS: readonly ExamItem[] = [
   { key: 'tonsils', modules: ['respiratory'], text: '扁桃体无肿大', topic: /扁桃体/u },
   { key: 'face', modules: ['edema'], text: '面部无浮肿', topic: /(?:面部|颜面|眼睑).{0,8}(?:肿|水肿)/u },
   { key: 'respiratory-movement', modules: ['respiratory'], text: '呼吸运动双侧对称', topic: /呼吸运动|呼吸.{0,5}(?:困难|费力)|三凹征/u },
-  { key: 'breath-sounds', modules: ['respiratory', 'cardiac'], text: '双肺呼吸音粗', topic: /呼吸音/u },
+  { key: 'breath-sounds', modules: ['respiratory', 'cardiac'], text: '双肺呼吸音清', topic: /呼吸音/u },
   { key: 'rales', modules: ['respiratory', 'cardiac'], text: '未闻及干湿性啰音', topic: /啰音|罗音|哮鸣音/u },
   { key: 'rhythm', modules: ['cardiac'], text: '心律齐', topic: /心律|心率不齐|房颤/u },
   { key: 'murmur', modules: ['cardiac'], text: '未闻及心脏病理性杂音', topic: /杂音/u },
@@ -56,11 +56,11 @@ export function selectPhysicalExamModules(input: Pick<ClinicalRecordFactRecord, 
 export const PHYSICAL_EXAM_GUIDANCE_PROMPT = [
   '【按本次就诊组织查体】先保留本次明确查体及异常体征，再从基础项目中选择与主诉、现病史及已选正式诊断相关的项目，最后补充不能遗漏的重点专科查体。历史共病不能单独触发整套查体。',
   `基础项目库（均为未核实的书写候选）：${PHYSICAL_EXAM_ITEMS.map((item) => item.text).join('；')}。`,
-  '按医生确认的书写习惯，肺部默认候选使用“双肺呼吸音粗”；该默认用语不代表正常或已实际听诊。已有明确呼吸音清、粗、减弱等结果时原样保留，不补默认候选，不覆盖医生修改。意识、精神、病容已有HIS独立字段，不补“神清/意识清楚”“精神佳/精神可”“无病容”等正常候选；本次明确异常原样保留。删除笼统的“腹无特殊”“神经系统检查阴性”。',
+  '按核实确认的书写习惯，肺部默认候选使用“双肺呼吸音清”；该默认用语不代表已实际听诊。已有明确呼吸音清、粗、减弱等结果时原样保留，不补默认候选，不覆盖医生修改。意识、精神、病容已有HIS独立字段，不补“神清/意识清楚”“精神佳/精神可”“无病容”等正常候选；本次明确异常原样保留。删除笼统的“腹无特殊”“神经系统检查阴性”。',
   '呼吸道优先咽部、呼吸运动、肺部听诊；高血压优先心肺及下肢水肿；糖尿病优先足部皮肤、足背动脉及水肿；腹痛优先腹部并按部位补反跳痛/肌紧张等；有神经症状再补针对性神经查体。',
   '身高、体重、腰围、血氧等数值只能来自本次明确测量，不能写默认正常数值；缺失数值仅保留具名占位（例如血氧饱和度:{血氧饱和度}%）。',
   '查体候选独立于其他字段最多24个紧凑项目，其他字段合计最多8项；不凑数。每个候选只描述一个可独立调整的项目，question写具体核查点；严重程度/重要鉴别相关项目用critical。',
-  'physicalExam只写本次明确查体；未明确的模板补充（含默认“双肺呼吸音粗”）写入候选列表并由界面标记AI，不得当作诊断、排除危险疾病或用药安全性的已核实依据。',
+  'physicalExam只写本次明确查体；未明确的模板补充（含默认“双肺呼吸音清”）写入候选列表并由界面标记AI，不得当作诊断、排除危险疾病或用药安全性的已核实依据。',
 ].join('\n');
 
 export const VOICE_PHYSICAL_EXAM_EXTENSION_PROMPT = [
@@ -74,7 +74,7 @@ export const VOICE_PHYSICAL_EXAM_EXTENSION_PROMPT = [
 export function canAppendPhysicalExamCandidate(candidate: string, explicitText: string): boolean {
   if (candidate.split(/[，,。；;\n]/u).some(isNormalGeneralPhysicalExamFinding)) return false;
   if (/神经系统检查阴性|腹无特殊/u.test(candidate)) return false;
-  if (/呼吸音粗/u.test(candidate) && !/^双肺呼吸音粗[。；]?$/u.test(candidate)) return false;
+  if (/呼吸音粗/u.test(candidate)) return false;
   if (/\d+(?:\.\d+)?\s*(?:℃|°C|次|mmHg|cm|kg|%|级|分)/iu.test(candidate)) return false;
   const topics = PHYSICAL_EXAM_ITEMS.filter((item) => item.topic.test(candidate));
   if (topics.some((item) => item.topic.test(explicitText))) return false;
@@ -99,8 +99,8 @@ export function completePhysicalExamSuggestions(
     }));
   // Model extensions may add specificity. Baseline fills only uncovered items.
   const candidates = [...incoming.filter((item) => item.field === 'physicalExam'
-    // A generic model normal finding must not replace the physician-agreed default.
-    && !/^双肺呼吸音清(?:晰)?[。；]?$/u.test(item.negativeRecordText)), ...baseline];
+    // A generic model coarse draft must not replace the confirmed default.
+    && !/^双肺呼吸音粗[。；]?$/u.test(item.negativeRecordText)), ...baseline];
   const accepted: ClinicalRecordFactSuggestion[] = [];
   let corpus = explicitText;
   for (const candidate of candidates) {
