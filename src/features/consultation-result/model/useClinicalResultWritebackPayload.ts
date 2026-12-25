@@ -16,6 +16,7 @@ import {
   getOrderServiceCode,
   getOrderServiceName,
   readFirstString,
+  type MedicineOrderFlags,
   type OrderItemResolvers,
 } from '@features/clinical-result';
 
@@ -101,12 +102,8 @@ export function createClinicalResultOrderItemResolvers(
 export function useClinicalResultWritebackPayload(options: ClinicalResultWritebackPayloadOptions) {
   const orderItemResolvers = createClinicalResultOrderItemResolvers(options);
 
-  function buildOrderListItem(rec: TreatmentRecommendation): Record<string, string | number> {
-    return buildClinicalOrderListItem(rec, orderItemResolvers);
-  }
-
-  function buildOrderList(items: TreatmentRecommendation[]): Array<Record<string, string | number>> {
-    return items.map((item) => buildOrderListItem(item));
+  function buildOrderList(items: TreatmentRecommendation[], medicineFlags?: MedicineOrderFlags) {
+    return items.map((item) => buildClinicalOrderListItem(item, orderItemResolvers, medicineFlags));
   }
 
   function buildDiagList(): Array<Record<string, string>> {

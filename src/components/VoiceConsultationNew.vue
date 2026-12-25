@@ -3559,7 +3559,7 @@ async function handleBatchWriteBack(): Promise<void> {
     const { selected } = preflight;
 
     const diagList = selectedScope.includeDiagnosis ? buildDiagList() : [];
-    const orderList = buildOrderList(selected);
+    const orderList = buildOrderList(selected, preflight.medicineFlags);
 
     const treatmentPlan = buildTreatmentPlanSummary(selected);
 

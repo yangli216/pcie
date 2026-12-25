@@ -412,6 +412,7 @@ export {
 export type {
   BuildDiagListInput,
   BuildRecordConfirmedPayloadInput,
+  MedicineOrderFlags,
   OrderItemResolvers,
   RecordConfirmedResultType,
   RecordConfirmedPatientSigningContext,

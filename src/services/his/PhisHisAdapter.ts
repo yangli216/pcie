@@ -818,6 +818,7 @@ export class PhisHisAdapter implements HisAdapter {
     return {
       orgCode: this.service.getOrgCode(),
       tenantId: this.service.getTenantId(),
+      loginOrgId: this.service.getLoginOrgId(),
     };
   }
 

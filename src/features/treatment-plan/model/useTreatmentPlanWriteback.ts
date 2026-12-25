@@ -141,7 +141,8 @@ export function useTreatmentPlanWriteback(options: TreatmentPlanWritebackOptions
       return false;
     }
 
-    if (!resolveConsultationId()) {
+    const consultationId = resolveConsultationId();
+    if (!consultationId) {
       notify('缺少当前患者标识，暂不能回写诊疗方案。');
       return false;
     }
@@ -156,7 +157,7 @@ export function useTreatmentPlanWriteback(options: TreatmentPlanWritebackOptions
 
     try {
       const preflight = await runWritebackPreflight();
-      if (!preflight.ready) {
+      if (!preflight.ready || consultationId !== resolveConsultationId()) {
         return false;
       }
 
@@ -169,13 +170,13 @@ export function useTreatmentPlanWriteback(options: TreatmentPlanWritebackOptions
           ? '患者本次门诊复诊，结合本次门诊病历及已出具的检验检查报告结果评估后续治疗方案。'
           : '');
       const result = buildRecordConfirmedPayload({
-        consultationId: resolveConsultationId(),
+        consultationId,
         requestId,
         chiefComplaint,
         historyOfPresentIllness,
         pastMedicalHistory: options.recordContext.value.pastMedicalHistory,
         diagList: buildDiagList(),
-        orderList: buildOrderList(selected),
+        orderList: buildOrderList(selected, preflight.medicineFlags),
         treatmentPlan: buildTreatmentPlanSummary(selected),
         extra: {
           referenceType: 'batch',

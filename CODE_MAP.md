@@ -36,7 +36,7 @@
 
 ---
 
-推荐药品一元标志由 `features/consultation-result/ui/MedicineOneYuanBadge.vue` 展示，`useTreatmentGates.ts` 解析当前药房，`PhisHisAdapter.fetchMedicineOneYuanFlag` 读取药房商品配置。仅影响卡片展示。
+推荐药品一元标志由 `features/consultation-result/ui/MedicineOneYuanBadge.vue` 展示，`useTreatmentGates.ts` 解析当前药房，`PhisHisAdapter.fetchMedicineOneYuanFlag` 读取药房商品配置。回写时由 `useClinicalResultWritebackPreflight.ts` 核对本次已选药品，`recordConfirmedPayload.ts` 生成药品明细的 `fgQy`。
 
 药品回写分类与五项拆方：PHIS `ClinicDoctorCoreAIModule` → `AiPrescriptionBuilder`（纯组方规则），桌面端继续发送同一条 `orderList`。
 

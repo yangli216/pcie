@@ -1,9 +1,13 @@
 import type { Ref } from 'vue';
 import type { Diagnosis, TreatmentRecommendation } from '@/types/consultation';
+import { getHisAdapter } from '@/services/his';
 import type { MedicalItem } from '@/services/medicalData';
 import { findAvailableAuxiliaryCatalogItem, rebindAuxiliaryCatalogTreatment } from '../../clinical-result/medicalItemMatchedItem';
 import { buildInventoryBlockedSubmitMessage } from '../../clinical-result/consultationSubmitPayload';
-import { getMatchedMedicalItemClientId, getStandardDiagnosisId } from '../../clinical-result/recordConfirmedPayload';
+import {
+  getMatchedItemRaw, getMatchedMedicalItemClientId, getStandardDiagnosisId,
+  type MedicineOrderFlags, type OrderItemResolvers,
+} from '../../clinical-result/recordConfirmedPayload';
 import {
   validateTreatmentRequiredFields,
   type TreatmentRequiredFieldResolverOptions,
@@ -30,6 +34,7 @@ export interface ClinicalResultWritebackPreflightOptions {
 export interface ClinicalResultWritebackPreflightResult {
   ready: boolean;
   selected: TreatmentRecommendation[];
+  medicineFlags?: MedicineOrderFlags;
 }
 
 export interface ClinicalResultWritebackPreflightInput {
@@ -38,6 +43,50 @@ export interface ClinicalResultWritebackPreflightInput {
   getAvailableExamLabItems?: () => Promise<readonly MedicalItem[]>;
   includeRestricted?: boolean;
   isCurrentSubmission?: () => boolean;
+}
+
+// 药房配置是可选信息。查询与库存核验并行，单项慢响应不影响其他药品的标志。
+const MEDICINE_FLAG_TIMEOUT_MS = 3000;
+
+function startMedicineFlagQuery(
+  medicines: TreatmentRecommendation[],
+  resolvers?: Partial<OrderItemResolvers>,
+) {
+  if (!medicines.length || !resolvers?.getServiceId || !resolvers.getExecDeptId) return;
+  const his = getHisAdapter();
+  if (!his?.fetchMedicineOneYuanFlag) return;
+  const { getServiceId, getExecDeptId } = resolvers;
+  const scope = his.getContextScope();
+  const fetchFlag = his.fetchMedicineOneYuanFlag.bind(his);
+  const pending = medicines.map(async (item) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const idSrv = getServiceId(item);
+      const idDeptExec = getExecDeptId(item);
+      if (!idSrv || !idDeptExec) return;
+      const result = await Promise.race([
+        fetchFlag({ id: idSrv, raw: getMatchedItemRaw(item) }, idDeptExec),
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => resolve(undefined), MEDICINE_FLAG_TIMEOUT_MS);
+        }),
+      ]);
+      if (typeof result?.isOneYuan !== 'boolean') return;
+      return [item, { idSrv, idDeptExec, isOneYuan: result.isOneYuan }] as const;
+    } catch {
+      // 未核实的标志留空，不把未知药品当作非一元药。
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  return async (): Promise<MedicineOrderFlags | undefined> => {
+    const rows = await Promise.all(pending);
+    const current = his.getContextScope();
+    if (his !== getHisAdapter() || scope.orgCode !== current.orgCode
+      || scope.tenantId !== current.tenantId || scope.loginOrgId !== current.loginOrgId) return;
+    return new Map(rows.filter(row => row !== undefined));
+  };
 }
 
 export function useClinicalResultWritebackPreflight(options: ClinicalResultWritebackPreflightOptions) {
@@ -95,15 +144,15 @@ export function useClinicalResultWritebackPreflight(options: ClinicalResultWrite
       const card = currentBindings.get(item)?.card;
       return card ? Object.assign(card, item) : item;
     }
-    const medicinesReady = await Promise.all(selected
-      .filter((item) => item.type === 'medicine')
+    const selectedMedicines = selected.filter((item) => item.type === 'medicine');
+    const medicinesReady = await Promise.all(selectedMedicines
       .map((item) => options.ensureMedicineSelectable(item, true)));
     if (medicinesReady.some((ready) => !ready)) {
       options.notify?.('存在当前药房无有效详情的药品，请取消选择后再提交', 'warning');
       return block(selected);
     }
 
-    const selectedMedicines = selected.filter((item) => item.type === 'medicine');
+    const readMedicineFlags = startMedicineFlagQuery(selectedMedicines, options.requiredFieldOptions?.resolvers);
     const medicineInventoriesReady = await Promise.all(selectedMedicines
       .map((item) => options.checkMedicineInventoryEnough(item, false)));
     const inventoryBlockedItems = selectedMedicines.filter((_, index) => !medicineInventoriesReady[index]);
@@ -116,6 +165,7 @@ export function useClinicalResultWritebackPreflight(options: ClinicalResultWrite
     if (selectedNonMedicines.length > 0) {
       await Promise.all(selectedNonMedicines.map((item) => options.hydrateMedicalItemDetail(item)));
     }
+    const medicineFlags = await readMedicineFlags?.();
     if (input.isCurrentSubmission?.() === false) return block();
     // Detail hydration can add metadata and part options. Catalog identity and order bindings
     // still come from the actual openable row, even when the detail service supplies an older value.
@@ -164,6 +214,7 @@ export function useClinicalResultWritebackPreflight(options: ClinicalResultWrite
     return {
       ready: true,
       selected,
+      ...(medicineFlags?.size ? { medicineFlags } : {}),
     };
   }
 

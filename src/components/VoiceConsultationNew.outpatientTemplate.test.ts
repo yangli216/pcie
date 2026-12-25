@@ -77,9 +77,11 @@ vi.mock('@tauri-apps/plugin-store', async original => {
     Store: class { static load = async () => store; static get = async () => null; },
     LazyStore: class { get = store.get; set = store.set; save = store.save; delete = store.delete; } };
 });
-vi.mock('@/services/his', async original => ({
-  ...await original<any>(),
-  getHisAdapter: () => ({
+vi.mock('@/services/his', async original => {
+  const adapter = {
+    fetchMedicineOneYuanFlag: async ({ id }: { id: string }, store: string) => ({
+      isOneYuan: id === 'SYN-PRIVATE-CATALOG-ID' && store === 'SYN-STORE' ? true : null, raw: [],
+    }),
     fetchPatientInfo: async () => null,
     fetchPatientHistory: async () => null,
     fetchOutpatientMedicalRecord: async () => null,
@@ -103,8 +105,9 @@ vi.mock('@/services/his', async original => ({
     fetchMedicineStoreIds: async () => [],
     fetchExecutionDepartments: async () => [],
     getDefaultExecDeptId: () => '',
-  }),
-}));
+  };
+  return { ...await original<any>(), getHisAdapter: () => adapter };
+});
 vi.mock('@/services/llm', async original => ({
   ...await original<any>(),
   analyzePatientRisks: vi.fn(async () => []),
@@ -638,7 +641,7 @@ describe('voice result with an HIS outpatient template', () => {
       visitId, requestId: template.requestId, resultType: 'record-confirmed',
       templateMetadata: { templateId: template.templateId, templateHash: await hashOutpatientEmrTemplate(template.templateHtml, template.templateDefinition) },
       fieldValues: { 主诉文本: edited, 现病史文本: record.historyOfPresentIllness },
-      diagList: [{ naDiag: '高血压' }], orderList: [{ idSrv: 'SYN-PRIVATE-CATALOG-ID', naSrv: '合成片', amount: 14 }],
+      diagList: [{ naDiag: '高血压' }], orderList: [{ idSrv: 'SYN-PRIVATE-CATALOG-ID', naSrv: '合成片', amount: 14, fgQy: '1' }],
     });
     expect(payload).not.toHaveProperty('templateBindingSource');
     const saved = vi.fn();

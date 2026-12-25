@@ -88,7 +88,7 @@ export interface MedicineDetail {
   raw: Record<string, unknown>;
 }
 
-/** 当前药房商品的一元标志，仅用于推荐展示。null 表示无法确认。 */
+/** 当前药房商品的一元标志。null 表示无法确认，回写时省略该字段。 */
 export interface MedicineOneYuanFlag {
   isOneYuan: boolean | null;
   raw: Record<string, unknown>[];
@@ -213,6 +213,8 @@ export interface InventoryCheckResult {
 export interface HisContextScope {
   orgCode: string;
   tenantId: string;
+  /** 登录机构主键，不能用目录兼容编码替代。 */
+  loginOrgId?: string;
 }
 
 /**

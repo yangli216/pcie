@@ -5,6 +5,7 @@ import {
   buildDiagList,
   buildOrderListItem,
   buildRecordConfirmedPayload,
+  type MedicineOrderFlags,
   type OrderItemResolvers,
 } from '../../clinical-result/recordConfirmedPayload';
 import { buildTreatmentPlanSummary } from '../../clinical-result/consultationSubmitPayload';
@@ -18,6 +19,7 @@ export interface SymptomFinalWritebackFeedbackPayload {
 export interface SymptomFinalWritebackPreflightResult {
   ready: boolean;
   selected: TreatmentRecommendation[];
+  medicineFlags?: MedicineOrderFlags;
 }
 
 export interface SymptomConsultationFinalWritebackOptions {
@@ -67,7 +69,7 @@ export function useSymptomConsultationFinalWriteback(
     const consultationId = options.resolveConsultationId();
     try {
       const preflight = await options.runPreflight();
-      if (!preflight.ready) {
+      if (!preflight.ready || consultationId !== options.resolveConsultationId()) {
         busy.value = false;
         return;
       }
@@ -79,7 +81,7 @@ export function useSymptomConsultationFinalWriteback(
         patientTetId: options.getPatientTetId(),
       });
       const orderList = preflight.selected.map((item) => (
-        buildOrderListItem(item, options.orderItemResolvers)
+        buildOrderListItem(item, options.orderItemResolvers, preflight.medicineFlags)
       ));
       const result = buildRecordConfirmedPayload({
         consultationId,

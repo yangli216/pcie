@@ -32,6 +32,18 @@ const resolvers: OrderItemResolvers = {
 };
 
 describe('record confirmed medicine service code', () => {
+  it('only emits a verified flag while both product and store still match the selected item', () => {
+    const item: TreatmentRecommendation = {
+      type: 'medicine', name: '合成药', reason: '测试',
+      matchedItem: { id: 'MED', name: '合成药', raw: { fgQy: '1' } },
+    };
+    const flags = new Map([[item, { idSrv: 'MED', idDeptExec: 'DEPT-1', isOneYuan: false }]]);
+    expect(buildOrderListItem(item, resolvers)).not.toHaveProperty('fgQy');
+    expect(buildOrderListItem(item, resolvers, flags)).toHaveProperty('fgQy', '0');
+    expect(buildOrderListItem(item, { ...resolvers, getExecDeptId: () => 'OTHER' }, flags)).not.toHaveProperty('fgQy');
+    expect(buildOrderListItem(item, { ...resolvers, getServiceId: () => 'OTHER' }, flags)).not.toHaveProperty('fgQy');
+  });
+
   it('uses hydrated sdMed=2 over a stale cached medicine sdSrv=11', () => {
     const item = {
       type: 'medicine',

@@ -1,18 +1,21 @@
 // @vitest-environment jsdom
 // 引入 @features/clinical-result barrel 会连带加载 services/regional → updatePolicy 顶层 localStorage，
 // 与 useClinicalRecordFactConfirmation.test 等既有用例一致，本文件使用 jsdom 环境。
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 import type { AppPatient } from '@/types/appState';
 import type { Diagnosis, TreatmentRecommendation } from '@/types/consultation';
 import type { ExecDeptOption } from '@/utils/medicalDictionaryHelpers';
+import type { HisService } from '@/services/hisService';
+import { PhisHisAdapter } from '@/services/his/PhisHisAdapter';
 import { useTreatmentPlanWriteback } from './useTreatmentPlanWriteback';
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const listenMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }));
-vi.mock('@/services/his', () => ({ getHisAdapter: () => undefined }));
+const getHis = vi.hoisted(() => vi.fn());
+vi.mock('@/services/his', () => ({ getHisAdapter: getHis }));
 vi.mock('@/services/recommendationPreferenceTracker', () => ({
   trackFinalRecommendationPreferences: vi.fn(),
 }));
@@ -45,11 +48,12 @@ const labItem = {
 
 const patient = { visitId: 'visit-1', patientName: '测试患者' } as unknown as AppPatient;
 
-function createWriteback(notify = vi.fn()) {
+function createWriteback(notify = vi.fn(), items: TreatmentRecommendation[] = [labItem]) {
+  const currentPatient = ref({ ...patient });
   const writeback = useTreatmentPlanWriteback({
-    patient: ref(patient),
+    patient: currentPatient,
     diagnosis: ref(diagnosis),
-    treatments: ref([labItem]),
+    treatments: ref(items),
     recordContext: ref({
       chiefComplaint: '发热1天',
       historyOfPresentIllness: '患者发热1天。',
@@ -64,7 +68,7 @@ function createWriteback(notify = vi.fn()) {
     findFrequencyOptionByValue: () => undefined,
     findRouteOptionByValue: () => undefined,
     getDefaultPharmacyOption: () => undefined,
-    findMatchedPharmacyOption: () => undefined,
+    findMatchedPharmacyOption: (_, value) => ({ idSto: value }),
     ensureMedicineSelectable: async () => true,
     checkMedicineInventoryEnough: async () => true,
     hydrateMedicalItemDetail: async () => undefined,
@@ -73,8 +77,113 @@ function createWriteback(notify = vi.fn()) {
     hasRequiredBodySite: () => true,
     notify,
   });
-  return { writeback, notify };
+  return { writeback, notify, currentPatient };
 }
+
+function medicine(pharmacy: string): TreatmentRecommendation {
+  return {
+    type: 'medicine', name: '合成片', selected: true, reason: '测试', pharmacy,
+    insuranceType: '1', dosage: '1', dosageUnit: '片', days: '1', totalQty: '1',
+    frequencyKey: 'QD', routeKey: 'PO',
+    matchedItem: { id: 'MED', name: '合成片', raw: { idMedPro: 'MED', idSto: 'OLD', fgQy: '1' } },
+  };
+}
+
+describe('medicine flags in the final PHIS batch', () => {
+  const fetchStoreMedicineConfig = vi.fn();
+  const his = new PhisHisAdapter({
+    getOrgCode: () => 'CODE', getTenantId: () => 'TENANT', getLoginOrgId: () => 'ORG',
+    fetchStoreMedicineConfig,
+  } as unknown as HisService);
+  const row = { idMedPro: 'MED', idSto: 'A', idTet: 'TENANT', idOrg: 'ORG', fgQy: '1' };
+
+  afterEach(() => {
+    getHis.mockReset();
+    fetchStoreMedicineConfig.mockReset();
+    vi.useRealTimers();
+  });
+
+  it('keeps both flags and a lab in one ordered batch, scoped to the final product and pharmacy', async () => {
+    getHis.mockReturnValue(his);
+    fetchStoreMedicineConfig.mockResolvedValue([row, { ...row, idSto: 'B', fgQy: 0 }]);
+    const items = [medicine('A'), labItem, medicine('B'), { ...medicine('C'), selected: false }];
+    const { writeback } = createWriteback(vi.fn(), items);
+    expect(await writeback.submit()).toBe(true);
+    expect(fetchStoreMedicineConfig.mock.calls).toEqual([['MED', 'A'], ['MED', 'B']]);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    const [command, { result }] = invokeMock.mock.calls[0];
+    expect(command).toBe('complete_consultation');
+    expect(result).toMatchObject({
+      resultType: 'record-confirmed', referenceType: 'batch',
+      orderList: [
+        { idSrv: 'MED', idDeptExec: 'A', fgQy: '1' },
+        { idSrv: 'LAB-1' },
+        { idSrv: 'MED', idDeptExec: 'B', fgQy: '0' },
+      ],
+    });
+    expect(result.orderList[1]).not.toHaveProperty('fgQy');
+    expect(items[2].matchedItem?.raw?.fgQy).toBe('1');
+  });
+
+  it('omits only unknown flags, even if stale catalog data contains fgQy', async () => {
+    getHis.mockReturnValue(his);
+    fetchStoreMedicineConfig.mockImplementation(async (_, store) => {
+      if (store === 'A') return [{ ...row, idOrg: 'OTHER' }];
+      if (store === 'B') return [{ ...row, idSto: store, fgQy: '0' }];
+      if (store === 'C') return [{ ...row, idSto: store, fgQy: null }];
+      throw new Error('offline');
+    });
+    const { writeback } = createWriteback(vi.fn(), ['A', 'B', 'C', 'D'].map(medicine));
+    expect(await writeback.submit()).toBe(true);
+    const orders = invokeMock.mock.calls[0][1].result.orderList;
+    expect(orders).toHaveLength(4);
+    expect(orders[1].fgQy).toBe('0');
+    for (const i of [0, 2, 3]) expect(orders[i]).not.toHaveProperty('fgQy');
+  });
+
+  it('keeps resolved flags when another store times out and ignores its late response', async () => {
+    vi.useFakeTimers();
+    getHis.mockReturnValue(his);
+    let finish!: (rows: unknown[]) => void;
+    fetchStoreMedicineConfig.mockResolvedValueOnce([row])
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { writeback } = createWriteback(vi.fn(), [medicine('A'), medicine('B')]);
+    const submitted = writeback.submit();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await submitted).toBe(true);
+    finish([{ ...row, idSto: 'B' }]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    const orders = invokeMock.mock.calls[0][1].result.orderList;
+    expect(orders[0].fgQy).toBe('1');
+    expect(orders[1]).not.toHaveProperty('fgQy');
+  });
+
+  it('discards flags if only the login organization ID changes during preflight', async () => {
+    let loginOrgId = 'ORG';
+    getHis.mockReturnValue({
+      getContextScope: () => ({ orgCode: 'CODE', tenantId: 'TENANT', loginOrgId }),
+      fetchMedicineOneYuanFlag: async () => {
+        loginOrgId = 'OTHER';
+        return { isOneYuan: true };
+      },
+    });
+    const { writeback } = createWriteback(vi.fn(), [medicine('A')]);
+    expect(await writeback.submit()).toBe(true);
+    expect(invokeMock.mock.calls[0][1].result.orderList[0]).not.toHaveProperty('fgQy');
+  });
+
+  it('does not send a result to another visit while the pharmacy lookup is pending', async () => {
+    getHis.mockReturnValue(his);
+    const { writeback, currentPatient } = createWriteback(vi.fn(), [medicine('A')]);
+    fetchStoreMedicineConfig.mockImplementationOnce(async () => {
+      currentPatient.value.visitId = 'visit-2';
+      return [row];
+    });
+    expect(await writeback.submit()).toBe(false);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
 
 describe('useTreatmentPlanWriteback pending identity semantics', () => {
   it('submits selected exam/lab orders once without a recognition code', async () => {

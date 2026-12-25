@@ -264,6 +264,13 @@ export function buildDiagList(input: BuildDiagListInput): Array<Record<string, s
 
 // ===== orderList =====
 
+/** 仅本次预检有效，按已选条目区分同一商品在不同药房的配置。 */
+export type MedicineOrderFlags = ReadonlyMap<TreatmentRecommendation, {
+  idSrv: string;
+  idDeptExec: string;
+  isOneYuan: boolean;
+}>;
+
 /**
  * 构造单个 orderList 元素时所需的解析器。
  * 调用方按各自数据源（语音侧/症状侧）实现这些解析器后注入。
@@ -307,6 +314,7 @@ function resolveOrderAmount(rec: TreatmentRecommendation, normalized: TreatmentR
 export function buildOrderListItem(
   rec: TreatmentRecommendation,
   resolvers: OrderItemResolvers,
+  medicineFlags?: MedicineOrderFlags,
 ): Record<string, string | number> {
   const normalized = resolvers.normalize ? resolvers.normalize(rec) : rec;
   const orderServiceId = resolvers.getServiceId(rec);
@@ -328,8 +336,12 @@ export function buildOrderListItem(
   };
 
   if (rec.type === 'medicine') {
+    const flag = medicineFlags?.get(rec);
     return {
       ...base,
+      ...(flag && flag.idSrv === orderServiceId && flag.idDeptExec === execDeptId
+        ? { fgQy: flag.isOneYuan ? '1' : '0' }
+        : {}),
       doseOnce: normalized.dosage || '',
       unitDose: normalized.dosageUnit || '',
       idFreq: resolvers.getFrequencyKey?.(rec) || '',

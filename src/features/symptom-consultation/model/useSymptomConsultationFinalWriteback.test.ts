@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Diagnosis, TreatmentRecommendation } from '@/types/consultation';
-import { useSymptomConsultationFinalWriteback } from './useSymptomConsultationFinalWriteback';
+import { useSymptomConsultationFinalWriteback, type SymptomFinalWritebackPreflightResult } from './useSymptomConsultationFinalWriteback';
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
@@ -25,7 +25,7 @@ const labItem = {
   },
 } satisfies TreatmentRecommendation;
 
-function createController(onSuccess = vi.fn()) {
+function createController(onSuccess = vi.fn(), preflight: SymptomFinalWritebackPreflightResult = { ready: true, selected: [labItem] }) {
   return useSymptomConsultationFinalWriteback({
     resolveConsultationId: () => 'visit-1',
     canSubmit: () => true,
@@ -33,7 +33,7 @@ function createController(onSuccess = vi.fn()) {
     getPatientTetId: () => 'tenant-1',
     getRecord: () => ({ chiefComplaint: '发热1天', historyOfPresentIllness: '患者发热1天。' }),
     getPastMedicalHistory: () => '既往体健。',
-    runPreflight: async () => ({ ready: true, selected: [labItem] }),
+    runPreflight: async () => preflight,
     orderItemResolvers: {
       getServiceCode: (item) => item.matchedItem?.sdSrv || '',
       getServiceId: (item) => item.matchedItem?.id || '',
@@ -49,6 +49,19 @@ function createController(onSuccess = vi.fn()) {
 }
 
 describe('useSymptomConsultationFinalWriteback', () => {
+  it('passes the verified medicine flag to the symptom consultation batch', async () => {
+    const item: TreatmentRecommendation = {
+      type: 'medicine', name: '合成片', reason: '测试', selected: true,
+      matchedItem: { id: 'MED', name: '合成片', sdSrv: '11' },
+    };
+    const controller = createController(vi.fn(), {
+      ready: true, selected: [item],
+      medicineFlags: new Map([[item, { idSrv: 'MED', idDeptExec: 'DEPT-1', isOneYuan: true }]]),
+    });
+    await controller.submit();
+    expect(invokeMock.mock.calls[0][1].result.orderList).toMatchObject([{ idSrv: 'MED', fgQy: '1' }]);
+  });
+
   it('registers the request before dispatch and submits exam/lab orders without a recognition code', async () => {
     let resolveInvoke!: () => void;
     invokeMock.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveInvoke = resolve; }));

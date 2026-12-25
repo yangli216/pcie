@@ -154,7 +154,7 @@ export interface HisAdapter {
    */
   fetchMedicineProDetail(productId: string, storeId: string): Promise<MedicineDetail | null>;
 
-  /** 可选的药房商品标志查询。只用于展示，不参与处方校验。 */
+  /** 推荐展示和药品回写共用的药房商品标志查询。混合开立由 HIS 校验。 */
   fetchMedicineOneYuanFlag?(
     medicine: Pick<MedicineCatalogEntry, 'id' | 'raw'>,
     storeId: string,
