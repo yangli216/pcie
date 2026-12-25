@@ -60,6 +60,7 @@ describe('useSdkHandshakeController logging privacy', () => {
       expect.objectContaining({
         token: 'TOKEN-SENTINEL',
         orgCode: 'ORG-SENTINEL',
+        loginOrgId: null,
         tenantId: 'TENANT-SENTINEL',
         userRoleDeptIds: ['DEPT-SENTINEL'],
       }),
@@ -86,6 +87,21 @@ describe('useSdkHandshakeController logging privacy', () => {
     }
     expect(serializedLogs).not.toContain('his.example');
     expect(serializedLogs).toContain('hasBaseUrl');
+  });
+
+  it('keeps the PHIS login ID separate from a fallback organization code on each handshake', async () => {
+    const { handleSdkHandshake } = useSdkHandshakeController();
+    const login = (urt: unknown) => handleSdkHandshake({
+      origin: 'https://his.example/phis',
+      href: '',
+      extra: { emrAccessToken: 'token', urt },
+    });
+    await login(JSON.stringify({ orgId: ' org-id ', orgCode: 'org-code' }));
+    expect(mocks.getHisService).toHaveBeenLastCalledWith('https://his.example/phis',
+      expect.objectContaining({ loginOrgId: 'org-id', orgCode: 'org-id' }));
+    await login({ orgId: ' ', orgCode: 'org-code' });
+    expect(mocks.getHisService).toHaveBeenLastCalledWith('https://his.example/phis',
+      expect.objectContaining({ loginOrgId: null, orgCode: 'org-code' }));
   });
 
   it('normalizes a root SDK origin without adding a trailing slash', async () => {

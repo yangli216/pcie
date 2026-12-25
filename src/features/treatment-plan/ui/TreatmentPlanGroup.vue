@@ -25,6 +25,7 @@ const props = defineProps<{
   totalCount: number;
   isPharmacyRequired: (item: TreatmentRecommendation) => boolean;
   getPharmacyDisplay: (item: TreatmentRecommendation) => string;
+  getPharmacyStoreId: (item: TreatmentRecommendation) => string;
   hasRequiredPharmacy: (item: TreatmentRecommendation) => boolean;
   isExecDeptRequired: (item: TreatmentRecommendation) => boolean;
   getExecDeptDisplay: (item: TreatmentRecommendation) => string;
@@ -122,6 +123,7 @@ function getDisplayTreatmentMatchLabel(item: TreatmentRecommendation): string {
     :get-editor-key="getTreatmentEditorKey"
     :is-pharmacy-required="props.isPharmacyRequired"
     :get-pharmacy-display="props.getPharmacyDisplay"
+    :get-pharmacy-store-id="props.getPharmacyStoreId"
     :has-required-pharmacy="props.hasRequiredPharmacy"
     :is-exec-dept-required="props.isExecDeptRequired"
     :get-exec-dept-display="props.getExecDeptDisplay"

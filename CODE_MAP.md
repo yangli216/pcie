@@ -36,6 +36,8 @@
 
 ---
 
+推荐药品一元标志由 `features/consultation-result/ui/MedicineOneYuanBadge.vue` 展示，`useTreatmentGates.ts` 解析当前药房，`PhisHisAdapter.fetchMedicineOneYuanFlag` 读取药房商品配置。仅影响卡片展示。
+
 药品回写分类与五项拆方：PHIS `ClinicDoctorCoreAIModule` → `AiPrescriptionBuilder`（纯组方规则），桌面端继续发送同一条 `orderList`。
 
 同日跨报告验收：[report-cross-consistency-uat.md](docs/report-cross-consistency-uat.md)。同日跨报告校验：`features/report-interpretation/lib/reportConsistency.ts`（同日证据 Builder、提示词和输出校验）、`api/reportConsistencyHistory.ts`（外部报告关联）、`ui/ReportConsistencyPanel.vue`（冲突与核查展示）；工作台 controller 管理患者锚点及证据缓存。

@@ -892,6 +892,7 @@ onMounted(() => {
               :total-count="section.items.length"
               :is-pharmacy-required="treatmentGates.isPharmacyRequired"
               :get-pharmacy-display="treatmentGates.getPharmacyDisplay"
+              :get-pharmacy-store-id="treatmentGates.getPharmacyStoreId"
               :has-required-pharmacy="treatmentGates.hasRequiredPharmacy"
               :is-exec-dept-required="treatmentGates.isExecDeptRequired"
               :get-exec-dept-display="treatmentGates.getExecDeptDisplay"

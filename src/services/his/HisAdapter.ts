@@ -32,6 +32,7 @@ import type {
   MedicalItemPartOption,
   MedicineCatalogEntry,
   MedicineDetail,
+  MedicineOneYuanFlag,
   HisPatientInfo,
   HisPatientHistory,
   HisPatientHistoryQuery,
@@ -60,6 +61,7 @@ export type {
   MedicalItemPartOption,
   MedicineCatalogEntry,
   MedicineDetail,
+  MedicineOneYuanFlag,
   HisPatientInfo,
   HisPatientHistory,
   HisPatientHistoryQuery,
@@ -151,6 +153,12 @@ export interface HisAdapter {
    * 药品详情（按药房维度）。同上，返回 vendor-neutral 的 `MedicineDetail`。
    */
   fetchMedicineProDetail(productId: string, storeId: string): Promise<MedicineDetail | null>;
+
+  /** 可选的药房商品标志查询。只用于展示，不参与处方校验。 */
+  fetchMedicineOneYuanFlag?(
+    medicine: Pick<MedicineCatalogEntry, 'id' | 'raw'>,
+    storeId: string,
+  ): Promise<MedicineOneYuanFlag>;
 
   /** 处方下达前的库存校验 */
   checkMedicineInventoryEnough(items: InventoryCheckRequest[]): Promise<InventoryCheckResult>;

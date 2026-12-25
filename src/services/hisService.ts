@@ -182,6 +182,8 @@ export interface HisDictionaryResponse {
 export interface HisServiceContext {
   userRoleDeptIds?: string[];
   orgCode?: string | null;
+  /** 当前 PHIS 登录机构主键，仅取本次握手的 urt.orgId。 */
+  loginOrgId?: string | null;
   tenantId?: string | null;
 }
 
@@ -576,6 +578,7 @@ const HIS_CATALOG_ENDPOINTS = {
   medicineFrequency: 'api/phis.aiAdapterService/frequency',
   medicines: 'api/phis.aiAdapterService/queryMedicineList',
   medicineDetail: 'api/phis.aiAdapterService/loadMedicinePro',
+  storeMedicineConfig: 'api/phis.medicineConfig/queryStoMedList',
   availableMedicineInventory: 'api/phis.aiAdapterService/queryInvSubList',
   medicineInventoryCheck: 'api/phis.aiAdapterService/checkInvEnough',
   patientSearchByIdPi: 'api/phis.aiAdapterService/searchByIdPi',
@@ -599,6 +602,7 @@ export class HisService {
   private token: string;
   private userRoleDeptIds: string[];
   private orgCode: string;
+  private loginOrgId: string;
   private tenantId: string;
 
   /**
@@ -610,6 +614,7 @@ export class HisService {
     this.token = token;
     this.userRoleDeptIds = this.normalizeDeptIds(context?.userRoleDeptIds);
     this.orgCode = this.normalizeContextValue(context?.orgCode);
+    this.loginOrgId = this.normalizeContextValue(context?.loginOrgId);
     this.tenantId = this.normalizeContextValue(context?.tenantId);
   }
 
@@ -1125,6 +1130,17 @@ export class HisService {
     }
   }
 
+  /** 单个商品在指定药房的配置。第三个参数是 PHIS 的启用状态筛选。 */
+  async fetchStoreMedicineConfig(idMedPro: string, idSto: string): Promise<Record<string, unknown>[]> {
+    if (!idMedPro.trim() || !idSto.trim()) return [];
+
+    const endpoint = HIS_CATALOG_ENDPOINTS.storeMedicineConfig;
+    const response = await this.post<Record<string, unknown>[]>(endpoint, [idMedPro.trim(), idSto.trim(), '']);
+    this.assertBusinessSuccess(endpoint, response);
+    const rows = response.body ?? response.data;
+    return Array.isArray(rows) ? rows : [];
+  }
+
   /**
    * 校验药品库存是否充足
    * HIS 约定 code=200 表示库存充足，code>200 表示库存不足，msg 为具体原因。
@@ -1567,6 +1583,8 @@ export class HisService {
   }
 
   updateContext(context: HisServiceContext): void {
+    const previousOrgCode = this.orgCode;
+    const previousTenantId = this.tenantId;
     if ('userRoleDeptIds' in context) {
       this.userRoleDeptIds = this.normalizeDeptIds(context.userRoleDeptIds);
     }
@@ -1575,6 +1593,9 @@ export class HisService {
     }
     if ('tenantId' in context) {
       this.tenantId = this.normalizeContextValue(context.tenantId);
+    }
+    if ('loginOrgId' in context || previousOrgCode !== this.orgCode || previousTenantId !== this.tenantId) {
+      this.loginOrgId = this.normalizeContextValue(context.loginOrgId);
     }
   }
 
@@ -1588,6 +1609,10 @@ export class HisService {
 
   getOrgCode(): string {
     return this.orgCode;
+  }
+
+  getLoginOrgId(): string {
+    return this.loginOrgId;
   }
 
   async fetchMedicineStoreIds(orgCode: string): Promise<string[]> {
@@ -1715,31 +1740,14 @@ let instance: HisService | null = null;
  */
 export const getHisService = (
   baseUrl?: string,
-  auth?: {
-    token?: string;
-    userRoleDeptIds?: string[];
-    orgCode?: string | null;
-    tenantId?: string | null;
-  }
+  auth?: HisServiceContext & { token?: string }
 ): HisService | null => {
-  if (baseUrl && auth?.token) {
-    if (instance) {
-      instance = new HisService(baseUrl, auth.token, { userRoleDeptIds: auth.userRoleDeptIds, orgCode: auth.orgCode, tenantId: auth.tenantId });
-    } else {
-      instance = new HisService(baseUrl, auth.token, { userRoleDeptIds: auth.userRoleDeptIds, orgCode: auth.orgCode, tenantId: auth.tenantId });
-    }
-  } else if (instance && auth && ('userRoleDeptIds' in auth || 'orgCode' in auth || 'tenantId' in auth)) {
-    const context: HisServiceContext = {};
-    if ('userRoleDeptIds' in auth) {
-      context.userRoleDeptIds = auth.userRoleDeptIds;
-    }
-    if ('orgCode' in auth) {
-      context.orgCode = auth.orgCode;
-    }
-    if ('tenantId' in auth) {
-      context.tenantId = auth.tenantId;
-    }
-    instance.updateContext(context);
+  if (!auth) return instance;
+  const { token, ...context } = auth;
+  if (baseUrl && token) {
+    instance = new HisService(baseUrl, token, context);
+  } else {
+    instance?.updateContext(context);
   }
   return instance;
 };

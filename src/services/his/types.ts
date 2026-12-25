@@ -88,6 +88,12 @@ export interface MedicineDetail {
   raw: Record<string, unknown>;
 }
 
+/** 当前药房商品的一元标志，仅用于推荐展示。null 表示无法确认。 */
+export interface MedicineOneYuanFlag {
+  isOneYuan: boolean | null;
+  raw: Record<string, unknown>[];
+}
+
 /**
  * 检查/检验/处置项详情
  *

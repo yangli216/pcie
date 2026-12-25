@@ -91,6 +91,15 @@ export function useTreatmentGates(deps: Deps) {
     return matched?.name || '';
   }
 
+  /** 只在当前可用药房中唯一匹配时查询商品配置，不能沿用上一次详情中的药房。 */
+  function getPharmacyStoreId(rec: TreatmentRecommendation): string {
+    const current = rec.pharmacy?.trim();
+    if (!current || rec.pharmacyCleared) return '';
+    const matches = getCandidatePharmaciesForMedicine(rec)
+      .filter(option => option.name === current || option.idSto === current);
+    return matches.length === 1 ? matches[0].idSto?.trim() || '' : '';
+  }
+
   function hasRequiredPharmacy(rec: TreatmentRecommendation): boolean {
     return !isPharmacyRequired(rec) || !!getPharmacyDisplay(rec);
   }
@@ -131,6 +140,7 @@ export function useTreatmentGates(deps: Deps) {
     hasRequiredExecDept,
     hasRequiredBodySite,
     getPharmacyDisplay,
+    getPharmacyStoreId,
     getExecDeptDisplay,
     getBodySiteDisplay,
     ensurePharmacy,

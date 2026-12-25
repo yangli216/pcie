@@ -83,9 +83,11 @@ function resolveUrtPayload(raw: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function resolveHandshakeOrgCode(ctx: SdkHandshakePayload): string | null {
+function resolveFallbackOrgCode(
+  ctx: SdkHandshakePayload,
+  urt: Record<string, unknown> | undefined,
+): string | null {
   const extra = (ctx.extra && typeof ctx.extra === 'object') ? ctx.extra as Record<string, unknown> : undefined;
-  const urt = resolveUrtPayload(extra?.urt);
   const nestedSources: Array<Record<string, unknown> | undefined> = [
     urt,
     ctx as Record<string, unknown>,
@@ -95,11 +97,6 @@ function resolveHandshakeOrgCode(ctx: SdkHandshakePayload): string | null {
     (extra?.hospital && typeof extra.hospital === 'object') ? extra.hospital as Record<string, unknown> : undefined,
     (extra?.tenant && typeof extra.tenant === 'object') ? extra.tenant as Record<string, unknown> : undefined,
   ];
-
-  const orgId = readHandshakeStringField(urt, 'orgId');
-  if (orgId) {
-    return orgId;
-  }
 
   for (const source of nestedSources) {
     for (const field of HANDSHAKE_ORG_CODE_FIELDS) {
@@ -224,15 +221,16 @@ export function useSdkHandshakeController() {
 
     const baseUrl = resolveHandshakeBaseUrl(ctx);
     const token = ctx.extra?.emrAccessToken;
-    const orgCode = resolveHandshakeOrgCode(ctx);
+    const urt = resolveUrtPayload(ctx.extra?.urt);
+    const loginOrgId = readHandshakeStringField(urt, 'orgId');
+    const orgCode = loginOrgId ?? resolveFallbackOrgCode(ctx, urt);
     const tenantId = resolveHandshakeTenantId(ctx);
     const userRoleDeptIds = resolveHandshakeUserRoleDeptIds(ctx);
 
-    const urtForActor = resolveUrtPayload(ctx.extra?.urt);
-    setFeedbackActor(resolveFeedbackActorFromUrt(urtForActor, orgCode));
+    setFeedbackActor(resolveFeedbackActorFromUrt(urt, orgCode));
 
     if (baseUrl && token) {
-      getHisService(baseUrl, { token, userRoleDeptIds, orgCode, tenantId });
+      getHisService(baseUrl, { token, userRoleDeptIds, orgCode, loginOrgId, tenantId });
       resetHisAdapter();
       console.log('[SdkHandshakeController] HisService initialized', {
         hasBaseUrl: true,

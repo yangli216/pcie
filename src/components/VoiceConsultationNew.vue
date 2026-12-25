@@ -4225,6 +4225,7 @@ useChronicRefillTimingPresentation(() => ({
                   :get-editor-key="getTreatmentEditorKey"
                   :is-pharmacy-required="isPharmacyRequired"
                   :get-pharmacy-display="getPharmacyDisplay"
+                  :get-pharmacy-store-id="suspended ? undefined : treatmentGates.getPharmacyStoreId"
                   :has-required-pharmacy="hasRequiredPharmacy"
                   :is-exec-dept-required="isExecDeptRequired"
                   :get-exec-dept-display="getExecDeptDisplay"

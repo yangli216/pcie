@@ -1044,6 +1044,24 @@ function handleCardToggle(event: MouseEvent): void {
   text-overflow: ellipsis;
 }
 
+/* 标志占用标题行宽度时，给药名和规格留出换行空间，避免遮住药房和编辑操作。 */
+@media (min-width: 901px) {
+  .default-card-top-row:has(.medicine-one-yuan-badge) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
+
+.card-title-wrap:has(.medicine-one-yuan-badge),
+.worklist-name-wrap:has(.medicine-one-yuan-badge) {
+  flex-wrap: wrap;
+}
+
+.vcn-treatment-item:has(.medicine-one-yuan-badge) :is(.card-title, .default-spec-text, .worklist-spec-text) {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .match-token {
   display: inline-flex;
   align-items: center;

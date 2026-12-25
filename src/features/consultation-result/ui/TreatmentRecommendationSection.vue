@@ -19,6 +19,7 @@ import type { SecondarySelectorField } from '../model/useSecondarySelector';
 import { buildAuxiliaryRecommendationGroups } from '../model/auxiliaryRecommendationPresentation';
 import ManualMatchPicker, { type ManualMatchCandidate } from './ManualMatchPicker.vue';
 import MedicationPrescriptionHistoryReview from './MedicationPrescriptionHistoryReview.vue';
+import MedicineOneYuanBadge from './MedicineOneYuanBadge.vue';
 import TreatmentItemEditor from './TreatmentItemEditor.vue';
 import TreatmentRecommendationCard from './TreatmentRecommendationCard.vue';
 
@@ -61,6 +62,7 @@ const props = withDefaults(defineProps<{
   getEditorKey: (item: TreatmentRecommendation) => string;
   isPharmacyRequired: (item: TreatmentRecommendation) => boolean;
   getPharmacyDisplay: (item: TreatmentRecommendation) => string;
+  getPharmacyStoreId?: (item: TreatmentRecommendation) => string;
   hasRequiredPharmacy: (item: TreatmentRecommendation) => boolean;
   isExecDeptRequired: (item: TreatmentRecommendation) => boolean;
   getExecDeptDisplay: (item: TreatmentRecommendation) => string;
@@ -886,6 +888,14 @@ function getFeedbackSubmittedLabel(item: TreatmentRecommendation): string {
             @toggle-rejected="emit('toggleRejected', item, $event)"
             @toggle-editor="emit('toggleTreatmentEditor', item, $event)"
           >
+        <template #title-prefix>
+          <MedicineOneYuanBadge
+            v-if="item.type === 'medicine' && item.matchedItem && getPharmacyStoreId"
+            :medicine="item.matchedItem"
+            :store-id="getPharmacyStoreId(item)"
+          />
+        </template>
+
         <template #actions>
           <button
             v-if="showBodySiteChip && item.type === 'exam'"

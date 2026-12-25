@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createApp, nextTick, type App } from 'vue';
+import { createApp, nextTick, reactive, ref, type App } from 'vue';
+import * as his from '@/services/his';
+import { useTreatmentGates } from '../model/useTreatmentGates';
 import source from './TreatmentRecommendationSection.vue?raw';
 import cardSource from './TreatmentRecommendationCard.vue?raw';
 import diagnosisCardSource from './DiagnosisRecommendationCard.vue?raw';
@@ -12,6 +14,7 @@ let host: HTMLDivElement | undefined;
 
 afterEach(() => {
   app?.unmount();
+  vi.restoreAllMocks();
   app = undefined;
   host?.remove();
   host = undefined;
@@ -96,6 +99,113 @@ async function tick() {
   await nextTick();
   await nextTick();
 }
+
+describe('recommended medicine one-yuan badges', () => {
+  function setup() {
+    const fetchFlag = vi.fn<NonNullable<his.HisAdapter['fetchMedicineOneYuanFlag']>>();
+    const adapter = Object.assign(new his.MockHisAdapter(), { fetchMedicineOneYuanFlag: fetchFlag });
+    vi.spyOn(his, 'getHisAdapter').mockReturnValue(adapter);
+    const pharmacyOptions = ref([
+      { idDept: 'd1', idSto: 'a', name: '西药房' },
+      { idDept: 'd2', idSto: 'b', name: '分药房' },
+    ]);
+    const { getPharmacyStoreId, getPharmacyDisplay, isPharmacyRequired, hasRequiredPharmacy } =
+      useTreatmentGates({ pharmacyOptions, execDeptOptions: ref([]) });
+    const gates = { getPharmacyStoreId, getPharmacyDisplay, isPharmacyRequired, hasRequiredPharmacy };
+    const item = reactive(medicine({
+      pharmacy: '西药房', matchStatus: 'exact', selected: true,
+      matchedItem: { id: 'product', storeIds: ['a', 'b'], raw: { idSto: 'a' } },
+    }));
+    return { item, gates, fetchFlag, pharmacyOptions, adapter };
+  }
+
+  it.each(['default', 'worklist'])('shows both values beside the name without changing the %s prescription', async layoutVariant => {
+    const { item, gates, fetchFlag } = setup();
+    const other = medicine({ name: '另一药品', pharmacy: 'b', matchedItem: { id: 'cached' } });
+    const before = JSON.stringify([item, other]);
+    fetchFlag.mockResolvedValueOnce({ isOneYuan: true, raw: [] })
+      .mockResolvedValueOnce({ isOneYuan: false, raw: [] });
+    const { host, listeners } = mountSection([item, other], { ...gates, layoutVariant });
+    await tick();
+    const badges = host.querySelectorAll<HTMLElement>('.medicine-one-yuan-badge');
+    expect(Array.from(badges, badge => badge.textContent)).toEqual(['一元药品', '非一元药品']);
+    expect(badges[0].parentElement?.querySelector('.card-title')?.textContent).toBe(item.name);
+    badges[0].click();
+    expect(listeners.onToggle).not.toHaveBeenCalled();
+    expect(JSON.stringify([item, other])).toBe(before);
+    expect(fetchFlag).toHaveBeenNthCalledWith(2, other.matchedItem, 'b');
+  });
+
+  it('clears on pharmacy change, ignores late responses and updates on rematching', async () => {
+    const { item, gates, fetchFlag } = setup();
+    let finish!: (result: his.MedicineOneYuanFlag) => void;
+    fetchFlag.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ isOneYuan: false, raw: [] })
+      .mockResolvedValueOnce({ isOneYuan: true, raw: [] });
+    const { host } = mountSection([item], gates);
+    const label = () => host.querySelector('.medicine-one-yuan-badge')?.textContent;
+    expect(fetchFlag).toHaveBeenCalledWith(item.matchedItem, 'a');
+    item.pharmacy = '分药房';
+    await tick();
+    expect(fetchFlag).toHaveBeenLastCalledWith(item.matchedItem, 'b');
+    expect(label()).toBe('非一元药品');
+    finish({ isOneYuan: true, raw: [] });
+    await tick();
+    expect(label()).toBe('非一元药品');
+    item.matchedItem = { id: 'other' };
+    await tick();
+    expect(label()).toBe('一元药品');
+    item.pharmacy = '';
+    await tick();
+    expect(label()).toBeUndefined();
+    expect(fetchFlag).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not query non-medicines, unmatched products, unavailable or ambiguous stores', async () => {
+    const { item, gates, fetchFlag, pharmacyOptions } = setup();
+    pharmacyOptions.value[1].name = '西药房';
+    mountSection([
+      item,
+      medicine({ pharmacy: 'a' }),
+      medicine({ ...item, type: 'exam', pharmacy: 'a' }),
+      medicine({ ...item, pharmacy: 'b', matchedItem: { id: 'other', storeIds: ['a'] } }),
+    ], gates);
+    await tick();
+    expect(fetchFlag).not.toHaveBeenCalled();
+  });
+
+  it('leaves badges hidden for adapters without this capability', async () => {
+    const { item, gates } = setup();
+    vi.mocked(his.getHisAdapter).mockReturnValue(new his.MockHisAdapter());
+    const { host } = mountSection([item], gates);
+    await tick();
+    expect(host.querySelector('.medicine-one-yuan-badge')).toBeNull();
+    expect(host.querySelector('.card-title')?.textContent).toBe(item.name);
+  });
+
+  it('keeps failures and missing flags unknown and leaves the existing selection usable', async () => {
+    const { item, gates, fetchFlag } = setup();
+    fetchFlag.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce({ isOneYuan: null, raw: [] });
+    const { host, listeners } = mountSection([item], gates);
+    await tick();
+    expect(host.textContent).toContain('一元标志待确认');
+    item.pharmacy = '分药房';
+    await tick();
+    expect(host.textContent).toContain('一元标志待确认');
+    expect(item.selected).toBe(true);
+    host.querySelector<HTMLButtonElement>('.treatment-select-button')!.click();
+    expect(listeners.onToggle).toHaveBeenCalledWith(item);
+  });
+
+  it('discards a response that belongs to a previous HIS context', async () => {
+    const { item, gates, fetchFlag, adapter } = setup();
+    fetchFlag.mockResolvedValue({ isOneYuan: true, raw: [] });
+    const { host } = mountSection([item], gates);
+    vi.spyOn(adapter, 'getContextScope').mockReturnValue({ orgCode: 'changed', tenantId: 'changed' });
+    await tick();
+    expect(host.querySelector('.medicine-one-yuan-badge')).toBeNull();
+  });
+});
 
 describe('TreatmentRecommendationSection medicine card behavior', () => {
   it('renders no drug instruction trigger or popover on a matched medicine card', async () => {

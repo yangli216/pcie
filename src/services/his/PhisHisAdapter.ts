@@ -48,6 +48,7 @@ import type {
   MedicalItemPartOption,
   MedicineCatalogEntry,
   MedicineDetail,
+  MedicineOneYuanFlag,
   HisPatientInfo,
   HisPatientHistory,
   HisPatientHistoryQuery,
@@ -797,6 +798,7 @@ function mapOutpatientMedicalRecordContent(
 
 export class PhisHisAdapter implements HisAdapter {
   readonly vendor = 'phis';
+  private readonly pendingStoreConfigs = new Map<string, Promise<Record<string, unknown>[]>>();
   private visitPatientMap = new Map<string, string>();
   private visitTenantMap = new Map<string, string>();
   private visitDocumentCache = new Map<string, HisOutpatientMedicalRecordDocument[]>();
@@ -919,6 +921,43 @@ export class PhisHisAdapter implements HisAdapter {
 
       raw: detail as unknown as Record<string, unknown>,
     };
+  }
+
+  async fetchMedicineOneYuanFlag(
+    medicine: Pick<MedicineCatalogEntry, 'id' | 'raw'>,
+    storeId: string,
+  ): Promise<MedicineOneYuanFlag> {
+    const productId = trim(medicine.raw?.idMedPro) ?? trim(medicine.id);
+    const pharmacyId = trim(storeId);
+    // 目录缓存不含商品的 idOrg，始终按登录机构主键校验。orgCode 可能是兼容编码。
+    const loginOrgId = this.service.getLoginOrgId();
+    const sourceOrg = trim(medicine.raw?.idOrg);
+    if (!productId || !pharmacyId || !loginOrgId || (sourceOrg && sourceOrg !== loginOrgId)) {
+      return { isOneYuan: null, raw: [] };
+    }
+
+    const { orgCode, tenantId } = this.getContextScope();
+    const sourceTenant = trim(medicine.raw?.idTet);
+    const key = JSON.stringify([orgCode, loginOrgId, tenantId, productId, pharmacyId]);
+    let request = this.pendingStoreConfigs.get(key);
+    if (!request) {
+      request = this.service.fetchStoreMedicineConfig(productId, pharmacyId)
+        .finally(() => this.pendingStoreConfigs.delete(key));
+      this.pendingStoreConfigs.set(key, request);
+    }
+
+    const rows = await request;
+    if (this.service.getLoginOrgId() !== loginOrgId) return { isOneYuan: null, raw: [] };
+    const raw = rows.filter(row =>
+      trim(row?.idMedPro) === productId && trim(row.idSto) === pharmacyId
+      && trim(row.idOrg) === loginOrgId
+      && (!sourceTenant || trim(row.idTet) === sourceTenant)
+      && (!tenantId || trim(row.idTet) === tenantId),
+    );
+    const flag = raw.length === 1 ? raw[0].fgQy : undefined;
+    const isOneYuan = flag === '1' || flag === 1 ? true
+      : flag === '0' || flag === 0 ? false : null;
+    return { isOneYuan, raw };
   }
 
   // ---- 库存校验 ----

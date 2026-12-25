@@ -36,6 +36,7 @@ export type {
   MedicalItemPartOption,
   MedicineCatalogEntry,
   MedicineDetail,
+  MedicineOneYuanFlag,
   HisPatientInfo,
   HisPatientHistory,
   HisPatientHistoryQuery,

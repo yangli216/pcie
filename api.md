@@ -366,6 +366,7 @@ http://127.0.0.1:8081/api/handshake
 4. 此接口支持重复调用，每次成功调用都会更新存储的浏览器上下文。
 5. 推荐 HIS 在页面加载时调用一次，在用户重新登录、刷新 token 或切换组织后再调用一次以刷新授权上下文。
 6. 前端初始化 HIS 服务时会保留 `origin` 中 SDK 已提取的 contextPath，只移除 userinfo、query、fragment，并去除末尾多余 `/`；握手的控制台与本地联调日志均不得记录 origin/href 的具体值。
+7. PCIE 用本次握手的 `extra.urt.orgId` 核对 PHIS 药房商品配置的 `idOrg`。未提供该 ID 时，一元标志显示待确认，不影响握手、目录同步或回写。
 
 授权门禁说明：
 

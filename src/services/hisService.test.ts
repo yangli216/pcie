@@ -24,6 +24,117 @@ vi.mock('./hisIntegrationLog', async (importOriginal) => {
 import { HisService } from './hisService';
 import { PhisHisAdapter } from './his/PhisHisAdapter';
 
+describe('PHIS one-yuan medicine flag', () => {
+  const medicine = { id: 'product', raw: { idOrg: 'org-id', idSto: 'old-store' } };
+  const row = { idMedPro: 'product', idSto: 'store', idOrg: 'org-id', idTet: 'tenant', fgQy: '1' };
+  const adapter = new PhisHisAdapter(new HisService('https://his.example/phis/', 'synthetic-token', {
+    orgCode: 'org-code', loginOrgId: 'org-id', tenantId: 'tenant',
+  }));
+
+  beforeEach(() => {
+    mocks.fetch.mockReset();
+    mocks.invoke.mockReset().mockResolvedValue('log-id');
+  });
+
+  function reply(payload: unknown) {
+    mocks.fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => payload });
+  }
+
+  it('queries only the requested product and selected store and checks the source scope', async () => {
+    reply({ code: 200, body: [
+      { ...row, idSto: 'old-store', fgQy: '0' },
+      { ...row, idMedPro: 'other' },
+      { ...row, idOrg: 'other' },
+      { ...row, idTet: 'other' },
+      row,
+    ] });
+    await expect(adapter.fetchMedicineOneYuanFlag(medicine, ' store ')).resolves.toEqual({
+      isOneYuan: true, raw: [row],
+    });
+    expect(mocks.fetch).toHaveBeenCalledExactlyOnceWith(
+      'https://his.example/phis/api/phis.medicineConfig/queryStoMedList',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(['product', 'store', '']) }),
+    );
+  });
+
+  it.each([
+    ['0', false], [1, true], [0, false], [null, null], [undefined, null], ['2', null], [false, null],
+  ] as const)('maps fgQy %s for a cached product independently of price and spec', async (fgQy, expected) => {
+    reply({ code: '200', data: [{ ...row, fgQy, priceSale: 1, specSale: '10片(1元)' }] });
+    const result = await adapter.fetchMedicineOneYuanFlag({ id: 'product' }, 'store');
+    expect(result.isOneYuan).toBe(expected);
+  });
+
+  it.each(['other', 'org-code', '', undefined])('ignores an unverified idOrg (%s) for a cached product', async idOrg => {
+    reply({ code: 200, body: [{ ...row, idOrg, fgQy: '0' }] });
+    await expect(adapter.fetchMedicineOneYuanFlag({ id: 'product' }, 'store')).resolves.toEqual({
+      isOneYuan: null, raw: [],
+    });
+  });
+
+  it('uses only the current login row for cached products and retains the source check for fresh products', async () => {
+    const foreign = { ...row, idOrg: 'other', fgQy: '0' };
+    reply({ code: 200, body: [foreign, row] });
+    await expect(adapter.fetchMedicineOneYuanFlag({ id: 'product' }, 'store')).resolves.toEqual({
+      isOneYuan: true, raw: [row],
+    });
+    const stale = { id: 'product', raw: { idOrg: 'other' } };
+    expect((await adapter.fetchMedicineOneYuanFlag(stale, 'store')).isOneYuan).toBeNull();
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not infer the login ID from an organization code or a product', async () => {
+    const service = new HisService('https://his.example/phis/', 'token', { orgCode: row.idOrg, tenantId: row.idTet });
+    const unverified = new PhisHisAdapter(service);
+    expect((await unverified.fetchMedicineOneYuanFlag(medicine, 'store')).isOneYuan).toBeNull();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([{ orgCode: 'new-code' }, { tenantId: 'next' }])('clears an old login ID on scope change %o', async change => {
+    const service = new HisService('https://his.example/phis/', 'token', { loginOrgId: row.idOrg, tenantId: row.idTet });
+    const current = new PhisHisAdapter(service);
+    current.updateContext(change);
+    expect((await current.fetchMedicineOneYuanFlag({ id: 'product' }, 'store')).isOneYuan).toBeNull();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it('isolates in-flight requests when the login institution changes', async () => {
+    const service = new HisService('https://his.example/phis/', 'token', { loginOrgId: row.idOrg, tenantId: row.idTet });
+    const current = new PhisHisAdapter(service);
+    const read = () => current.fetchMedicineOneYuanFlag({ id: 'product' }, 'store');
+    reply({ code: 200, body: [row] });
+    const previous = read();
+    current.updateContext({ loginOrgId: 'next' });
+    reply({ code: 200, body: [{ ...row, idOrg: 'next', fgQy: '0' }] });
+    const next = read();
+    expect((await previous).isOneYuan).toBeNull();
+    expect((await next).isOneYuan).toBe(false);
+    expect(mocks.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores missing or ambiguous rows and rejects a failed business response', async () => {
+    for (const body of [[], [null], [{ fgQy: '0' }], [row, { ...row, fgQy: '0' }], { items: [row] }]) {
+      reply({ code: 200, body });
+      expect((await adapter.fetchMedicineOneYuanFlag(medicine, 'store')).isOneYuan).toBeNull();
+    }
+    reply({ code: 500, body: [row] });
+    await expect(adapter.fetchMedicineOneYuanFlag(medicine, 'store')).rejects.toThrow();
+  });
+
+  it('skips missing keys, shares pending requests and releases them for later refreshes', async () => {
+    await adapter.fetchMedicineOneYuanFlag(medicine, '');
+    await adapter.fetchMedicineOneYuanFlag({ id: '' }, 'store');
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    reply({ code: 200, body: [row] });
+    const read = () => adapter.fetchMedicineOneYuanFlag(medicine, 'store');
+    const results = await Promise.all([read(), read()]);
+    expect(results.map(result => result.isOneYuan)).toEqual([true, true]);
+    expect(mocks.fetch).toHaveBeenCalledTimes(1);
+    reply({ code: 200, body: [{ ...row, fgQy: '0' }] });
+    expect((await read()).isOneYuan).toBe(false);
+  });
+});
+
 describe('Baiyun patient lookup through PhisHisAdapter', () => {
   beforeEach(() => {
     mocks.fetch.mockReset();
